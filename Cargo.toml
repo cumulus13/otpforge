@@ -32,7 +32,7 @@ postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webp
 
 [dependencies]
 argon2 = "0.5"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4"
 clap-color-help = "0.1.3"
