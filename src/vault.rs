@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm as KdfAlgorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload as Payload_};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,27 @@ use crate::otp::{self, Algorithm, TotpParams};
 use crate::secret::Secret;
 use crate::uri;
 
-const FORMAT_VERSION: u32 = 1;
-const AAD: &[u8] = b"otpforge-vault-v1";
+const FORMAT_VERSION: u32 = 2;
+const AAD_V1: &[u8] = b"otpforge-vault-v1";
+const AAD_V2: &[u8] = b"otpforge-vault-v2";
+/// Deletion markers older than this are dropped during merges.
+const TOMBSTONE_TTL_SECS: u64 = 365 * 24 * 3600;
+
+fn aad(version: u32) -> &'static [u8] {
+    if version >= 2 {
+        AAD_V2
+    } else {
+        AAD_V1
+    }
+}
+
+/// Current Unix time in seconds (0 if the clock is before the epoch).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
@@ -87,6 +106,10 @@ pub struct Entry {
     /// Creation time (Unix seconds).
     #[zeroize(skip)]
     pub created: u64,
+    /// Last modification time (Unix seconds); `0` in vaults written before sync existed.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub updated: u64,
 }
 
 impl fmt::Debug for Entry {
@@ -126,9 +149,46 @@ impl Entry {
             digits: params.digits,
             period: params.period,
             created,
+            updated: created,
         };
         entry.uri()?; // validates issuer/account labels
         Ok(entry)
+    }
+
+    /// Last modification time, falling back to the creation time for old vaults.
+    pub fn updated(&self) -> u64 {
+        if self.updated == 0 {
+            self.created
+        } else {
+            self.updated
+        }
+    }
+
+    /// Field-by-field equality, including the secret.
+    pub fn same_as(&self, other: &Entry) -> bool {
+        self.name == other.name
+            && self.issuer == other.issuer
+            && self.account == other.account
+            && self.secret == other.secret
+            && self.algorithm == other.algorithm
+            && self.digits == other.digits
+            && self.period == other.period
+            && self.created == other.created
+            && self.updated() == other.updated()
+    }
+
+    /// Total order used to pick a winner when two devices changed the same account:
+    /// newest first, then deterministic content comparison so every device agrees.
+    fn merge_key(&self) -> (u64, &str, &str, &str, &str, u32, u64) {
+        (
+            self.updated(),
+            self.name.as_str(),
+            self.secret.as_str(),
+            self.issuer.as_deref().unwrap_or(""),
+            self.account.as_deref().unwrap_or(""),
+            self.digits,
+            self.period,
+        )
     }
 
     /// The entry's secret.
@@ -157,6 +217,29 @@ impl Entry {
     }
 }
 
+/// Marker recording that an account was deleted, so deletions propagate through sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    /// Name of the deleted account.
+    pub name: String,
+    /// Deletion time (Unix seconds).
+    pub deleted_at: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct Payload {
+    #[serde(default)]
+    entries: Vec<Entry>,
+    #[serde(default)]
+    tombstones: Vec<Tombstone>,
+}
+
+#[derive(Serialize)]
+struct PayloadRef<'a> {
+    entries: &'a [Entry],
+    tombstones: &'a [Tombstone],
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Kdf {
     algorithm: String,
@@ -172,6 +255,8 @@ struct FileFormat {
     encrypted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<Tombstone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kdf: Option<Kdf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,7 +292,7 @@ fn decode_field(value: Option<&String>, what: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::Vault(format!("invalid {what}: {e}")))
 }
 
-fn decrypt(file: &FileFormat, passphrase: &str) -> Result<Vec<Entry>> {
+fn decrypt(file: &FileFormat, passphrase: &str) -> Result<Payload> {
     let kdf = file
         .kdf
         .as_ref()
@@ -238,17 +323,25 @@ fn decrypt(file: &FileFormat, passphrase: &str) -> Result<Vec<Entry>> {
         cipher
             .decrypt(
                 &Nonce::from(nonce),
-                Payload {
+                Payload_ {
                     msg: &ciphertext,
-                    aad: AAD,
+                    aad: aad(file.version),
                 },
             )
             .map_err(|_| Error::Vault("wrong passphrase or corrupted vault".into()))?,
     );
-    Ok(serde_json::from_slice(&plain)?)
+    if file.version >= 2 {
+        Ok(serde_json::from_slice(&plain)?)
+    } else {
+        // Version 1 stored a bare list of entries.
+        Ok(Payload {
+            entries: serde_json::from_slice(&plain)?,
+            tombstones: Vec::new(),
+        })
+    }
 }
 
-fn encrypt(entries: &[Entry], passphrase: &str) -> Result<FileFormat> {
+fn encrypt(entries: &[Entry], tombstones: &[Tombstone], passphrase: &str) -> Result<FileFormat> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|e| Error::Rng(e.to_string()))?;
@@ -261,13 +354,16 @@ fn encrypt(entries: &[Entry], passphrase: &str) -> Result<FileFormat> {
         KDF_P_COST,
     )?;
     let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(vault_err("cipher setup"))?;
-    let plain = Zeroizing::new(serde_json::to_vec(entries)?);
+    let plain = Zeroizing::new(serde_json::to_vec(&PayloadRef {
+        entries,
+        tombstones,
+    })?);
     let ciphertext = cipher
         .encrypt(
             &Nonce::from(nonce),
-            Payload {
+            Payload_ {
                 msg: &plain,
-                aad: AAD,
+                aad: aad(FORMAT_VERSION),
             },
         )
         .map_err(|_| Error::Vault("encryption failed".into()))?;
@@ -275,6 +371,7 @@ fn encrypt(entries: &[Entry], passphrase: &str) -> Result<FileFormat> {
         version: FORMAT_VERSION,
         encrypted: true,
         entries: Vec::new(),
+        tombstones: Vec::new(),
         kdf: Some(Kdf {
             algorithm: "argon2id".into(),
             m_cost: KDF_M_COST,
@@ -287,7 +384,7 @@ fn encrypt(entries: &[Entry], passphrase: &str) -> Result<FileFormat> {
     })
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -330,9 +427,10 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// The account vault.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Vault {
     entries: Vec<Entry>,
+    tombstones: Vec<Tombstone>,
     passphrase: Option<Zeroizing<String>>,
 }
 
@@ -342,6 +440,24 @@ impl fmt::Debug for Vault {
             .field("entries", &self.entries.len())
             .field("encrypted", &self.is_encrypted())
             .finish()
+    }
+}
+
+/// Differences between two vault states, by account name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VaultDiff {
+    /// Accounts present only in the newer state.
+    pub added: Vec<String>,
+    /// Accounts present in both but changed.
+    pub updated: Vec<String>,
+    /// Accounts present only in the older state.
+    pub removed: Vec<String>,
+}
+
+impl VaultDiff {
+    /// True when nothing differs.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
     }
 }
 
@@ -360,6 +476,55 @@ impl Vault {
         Self::default()
     }
 
+    /// Parses vault file contents. `label` names the source in error messages.
+    /// `ask_passphrase` is only called when the data is encrypted.
+    pub fn from_bytes<F>(raw: &[u8], label: &str, ask_passphrase: F) -> Result<Self>
+    where
+        F: FnOnce() -> Result<Zeroizing<String>>,
+    {
+        let file: FileFormat = serde_json::from_slice(raw)
+            .map_err(|e| Error::Vault(format!("{label} is not a valid vault: {e}")))?;
+        if file.version == 0 || file.version > FORMAT_VERSION {
+            return Err(Error::Vault(format!(
+                "unsupported vault version {} in {label} (this build supports up to {FORMAT_VERSION}; upgrade otpforge)",
+                file.version
+            )));
+        }
+        if file.encrypted {
+            let passphrase = ask_passphrase()?;
+            let payload = decrypt(&file, &passphrase)?;
+            Ok(Self {
+                entries: payload.entries,
+                tombstones: payload.tombstones,
+                passphrase: Some(passphrase),
+            })
+        } else {
+            Ok(Self {
+                entries: file.entries,
+                tombstones: file.tombstones,
+                passphrase: None,
+            })
+        }
+    }
+
+    /// Serialises the vault exactly as it is written to disk (encrypted when a
+    /// passphrase is set). Salt and nonce are regenerated on every call.
+    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let file = match &self.passphrase {
+            Some(p) => encrypt(&self.entries, &self.tombstones, p)?,
+            None => FileFormat {
+                version: FORMAT_VERSION,
+                encrypted: false,
+                entries: self.entries.clone(),
+                tombstones: self.tombstones.clone(),
+                kdf: None,
+                nonce: None,
+                ciphertext: None,
+            },
+        };
+        Ok(Zeroizing::new(serde_json::to_vec_pretty(&file)?))
+    }
+
     /// Loads the vault at `path`. A missing file yields an empty vault.
     /// `ask_passphrase` is only called when the file is encrypted.
     pub fn load<F>(path: &Path, ask_passphrase: F) -> Result<Self>
@@ -371,49 +536,27 @@ impl Vault {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(e) => return Err(e.into()),
         };
-        let file: FileFormat = serde_json::from_slice(&raw)
-            .map_err(|e| Error::Vault(format!("{} is not a valid vault: {e}", path.display())))?;
-        if file.version != FORMAT_VERSION {
-            return Err(Error::Vault(format!(
-                "unsupported vault version {} (this build supports {FORMAT_VERSION})",
-                file.version
-            )));
-        }
-        if file.encrypted {
-            let passphrase = ask_passphrase()?;
-            let entries = decrypt(&file, &passphrase)?;
-            Ok(Self {
-                entries,
-                passphrase: Some(passphrase),
-            })
-        } else {
-            Ok(Self {
-                entries: file.entries,
-                passphrase: None,
-            })
-        }
+        Self::from_bytes(&raw, &path.display().to_string(), ask_passphrase)
     }
 
     /// Writes the vault atomically (temp file + rename, mode `0600`).
     pub fn save(&self, path: &Path) -> Result<()> {
-        let file = match &self.passphrase {
-            Some(p) => encrypt(&self.entries, p)?,
-            None => FileFormat {
-                version: FORMAT_VERSION,
-                encrypted: false,
-                entries: self.entries.clone(),
-                kdf: None,
-                nonce: None,
-                ciphertext: None,
-            },
-        };
-        let bytes = Zeroizing::new(serde_json::to_vec_pretty(&file)?);
-        atomic_write(path, &bytes)
+        atomic_write(path, &self.to_bytes()?)
     }
 
     /// Whether saving will encrypt the vault.
     pub fn is_encrypted(&self) -> bool {
         self.passphrase.is_some()
+    }
+
+    /// The passphrase currently protecting the vault, if any.
+    pub fn passphrase(&self) -> Option<&Zeroizing<String>> {
+        self.passphrase.as_ref()
+    }
+
+    /// True when there are no accounts and no deletion markers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.tombstones.is_empty()
     }
 
     /// Enables encryption with `passphrase`, or disables it with `None`.
@@ -434,29 +577,62 @@ impl Vault {
         &self.entries
     }
 
+    /// Deletion markers (used by sync).
+    pub fn tombstones(&self) -> &[Tombstone] {
+        &self.tombstones
+    }
+
     /// Adds an entry; with `replace` an existing entry of the same name is overwritten.
-    pub fn add(&mut self, entry: Entry, replace: bool) -> Result<()> {
+    pub fn add(&mut self, mut entry: Entry, replace: bool) -> Result<()> {
+        // A re-added account must win over any older deletion marker, even with clock skew.
+        if let Some(t) = self
+            .tombstones
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&entry.name))
+        {
+            entry.updated = entry.updated().max(t.deleted_at + 1);
+        }
         match self
             .entries
             .iter()
             .position(|e| e.name.eq_ignore_ascii_case(&entry.name))
         {
-            Some(i) if replace => self.entries[i] = entry,
+            Some(i) if replace => {
+                entry.updated = entry.updated().max(self.entries[i].updated() + 1);
+                self.entries[i] = entry.clone();
+            }
             Some(_) => return Err(Error::EntryExists(entry.name.clone())),
-            None => self.entries.push(entry),
+            None => self.entries.push(entry.clone()),
         }
+        self.tombstones
+            .retain(|t| !t.name.eq_ignore_ascii_case(&entry.name));
         self.entries.sort_by_key(|e| e.name.to_ascii_lowercase());
         Ok(())
     }
 
-    /// Removes the entry named exactly `name` (case-insensitive).
+    /// Removes the entry named exactly `name` (case-insensitive) and records a
+    /// deletion marker so the removal propagates through sync.
     pub fn remove(&mut self, name: &str) -> Result<Entry> {
+        self.remove_at(name, now_secs())
+    }
+
+    /// Like [`Vault::remove`] with an explicit timestamp.
+    pub fn remove_at(&mut self, name: &str, now: u64) -> Result<Entry> {
         let i = self
             .entries
             .iter()
             .position(|e| e.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| Error::EntryNotFound(name.to_owned()))?;
-        Ok(self.entries.remove(i))
+        let entry = self.entries.remove(i);
+        let deleted_at = now.max(entry.updated() + 1);
+        self.tombstones
+            .retain(|t| !t.name.eq_ignore_ascii_case(&entry.name));
+        self.tombstones.push(Tombstone {
+            name: entry.name.clone(),
+            deleted_at,
+        });
+        self.tombstones.sort_by_key(|t| t.name.to_ascii_lowercase());
+        Ok(entry)
     }
 
     /// Finds an entry by exact name, or by unique case-insensitive prefix.
@@ -485,6 +661,95 @@ impl Vault {
                     .collect::<Vec<_>>()
                     .join(", "),
             }),
+        }
+    }
+}
+
+impl Vault {
+    /// True when both vaults hold exactly the same accounts and deletion markers
+    /// (the passphrase and on-disk encoding are ignored).
+    pub fn same_content(&self, other: &Vault) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.tombstones == other.tombstones
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(a, b)| a.same_as(b))
+    }
+
+    /// Differences from `self` (older) to `newer`, by account name.
+    pub fn diff_to(&self, newer: &Vault) -> VaultDiff {
+        let mut diff = VaultDiff::default();
+        for e in &newer.entries {
+            match self
+                .entries
+                .iter()
+                .find(|o| o.name.eq_ignore_ascii_case(&e.name))
+            {
+                None => diff.added.push(e.name.clone()),
+                Some(o) if !o.same_as(e) => diff.updated.push(e.name.clone()),
+                Some(_) => {}
+            }
+        }
+        for o in &self.entries {
+            if !newer
+                .entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&o.name))
+            {
+                diff.removed.push(o.name.clone());
+            }
+        }
+        diff
+    }
+
+    /// Merges two vault states account by account (last writer wins, deletions
+    /// propagate through tombstones; on a tie the account is kept). The result keeps
+    /// `self`'s passphrase. Merging is commutative and idempotent.
+    pub fn merged_with(&self, other: &Vault, now: u64) -> Vault {
+        use std::collections::BTreeMap;
+
+        let mut best: BTreeMap<String, &Entry> = BTreeMap::new();
+        for e in self.entries.iter().chain(&other.entries) {
+            let key = e.name.to_ascii_lowercase();
+            match best.get(&key) {
+                Some(cur) if cur.merge_key() >= e.merge_key() => {}
+                _ => {
+                    best.insert(key, e);
+                }
+            }
+        }
+        let mut deleted: BTreeMap<String, &Tombstone> = BTreeMap::new();
+        for t in self.tombstones.iter().chain(&other.tombstones) {
+            let key = t.name.to_ascii_lowercase();
+            match deleted.get(&key) {
+                Some(cur) if (cur.deleted_at, &cur.name) >= (t.deleted_at, &t.name) => {}
+                _ => {
+                    deleted.insert(key, t);
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        for (key, e) in &best {
+            let removed = deleted.get(key).is_some_and(|t| t.deleted_at > e.updated());
+            if !removed {
+                entries.push((*e).clone());
+            }
+        }
+        let mut tombstones = Vec::new();
+        for (key, t) in &deleted {
+            let superseded = best.get(key).is_some_and(|e| e.updated() >= t.deleted_at);
+            let expired = now.saturating_sub(t.deleted_at) > TOMBSTONE_TTL_SECS;
+            if !superseded && !expired {
+                tombstones.push((*t).clone());
+            }
+        }
+        Vault {
+            entries,
+            tombstones,
+            passphrase: self.passphrase.clone(),
         }
     }
 }
@@ -650,5 +915,191 @@ mod tests {
     #[test]
     fn debug_never_leaks_secret() {
         assert!(!format!("{:?}", entry("pypi")).contains("GEZDG"));
+    }
+
+    fn entry_at(name: &str, secret: &str, ts: u64) -> Entry {
+        let secret = Secret::from_base32(secret).unwrap();
+        Entry::new(name, &secret, None, None, TotpParams::default(), ts).unwrap()
+    }
+
+    const S1: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const S2: &str = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43UOV3HO6DZPI";
+
+    fn vault_with(entries: Vec<Entry>) -> Vault {
+        let mut v = Vault::new();
+        for e in entries {
+            v.add(e, false).unwrap();
+        }
+        v
+    }
+
+    #[test]
+    fn loads_version_1_files() {
+        // Exactly what releases before sync support wrote.
+        let v1 = format!(
+            r#"{{"version":1,"encrypted":false,"entries":[{{"name":"pypi","issuer":"PyPI","secret":"{S1}","algorithm":"sha1","digits":6,"period":30,"created":5}}]}}"#
+        );
+        let v = Vault::from_bytes(v1.as_bytes(), "t", no_prompt).unwrap();
+        assert_eq!(v.entries().len(), 1);
+        assert_eq!(v.entries()[0].updated(), 5);
+        assert!(v.tombstones().is_empty());
+        // and re-saves as version 2
+        let out = String::from_utf8(v.to_bytes().unwrap().to_vec()).unwrap();
+        assert!(out.contains("\"version\": 2"));
+    }
+
+    #[test]
+    fn loads_encrypted_version_1_files() {
+        // Build a v1 encrypted payload by hand: bare entry list, v1 AAD.
+        let entries = vec![entry("pypi")];
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut salt).unwrap();
+        getrandom::fill(&mut nonce).unwrap();
+        let key = derive_key(b"correct horse", &salt, KDF_M_COST, KDF_T_COST, KDF_P_COST).unwrap();
+        let cipher = ChaCha20Poly1305::new_from_slice(&*key).unwrap();
+        let plain = serde_json::to_vec(&entries).unwrap();
+        let ct = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload_ {
+                    msg: &plain,
+                    aad: AAD_V1,
+                },
+            )
+            .unwrap();
+        let file = FileFormat {
+            version: 1,
+            encrypted: true,
+            entries: vec![],
+            tombstones: vec![],
+            kdf: Some(Kdf {
+                algorithm: "argon2id".into(),
+                m_cost: KDF_M_COST,
+                t_cost: KDF_T_COST,
+                p_cost: KDF_P_COST,
+                salt: BASE64.encode(&salt),
+            }),
+            nonce: Some(BASE64.encode(&nonce)),
+            ciphertext: Some(BASE64.encode(&ct)),
+        };
+        let raw = serde_json::to_vec(&file).unwrap();
+        let v = Vault::from_bytes(&raw, "t", pass("correct horse")).unwrap();
+        assert_eq!(v.entries().len(), 1);
+        assert!(v.is_encrypted());
+    }
+
+    #[test]
+    fn rejects_future_versions() {
+        let raw = br#"{"version":99,"encrypted":false}"#;
+        assert!(Vault::from_bytes(raw, "t", no_prompt).is_err());
+    }
+
+    #[test]
+    fn remove_records_tombstone_and_add_clears_it() {
+        let mut v = vault_with(vec![entry_at("a", S1, 100)]);
+        v.remove_at("a", 200).unwrap();
+        assert!(v.entries().is_empty());
+        assert_eq!(v.tombstones()[0].deleted_at, 200);
+        v.add(entry_at("a", S1, 150), false).unwrap(); // clock behind: must still win
+        assert!(v.tombstones().is_empty());
+        assert!(v.find("a").unwrap().updated() > 200);
+    }
+
+    #[test]
+    fn merge_unions_additions_from_both_sides() {
+        let a = vault_with(vec![entry_at("a", S1, 10)]);
+        let b = vault_with(vec![entry_at("b", S2, 20)]);
+        let m = a.merged_with(&b, 1000);
+        let names: Vec<_> = m.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(
+            m.same_content(&b.merged_with(&a, 1000)),
+            "merge must commute"
+        );
+        assert!(
+            m.same_content(&m.merged_with(&a, 1000)),
+            "merge must be idempotent"
+        );
+    }
+
+    #[test]
+    fn merge_propagates_deletion_and_respects_readd() {
+        let base = vault_with(vec![entry_at("a", S1, 10), entry_at("b", S2, 10)]);
+        let mut phone = base.clone();
+        phone.remove_at("a", 50).unwrap();
+        let laptop = base.clone();
+        let m = laptop.merged_with(&phone, 100);
+        assert_eq!(m.entries().len(), 1);
+        assert_eq!(m.entries()[0].name, "b");
+        assert_eq!(m.tombstones().len(), 1);
+
+        // re-adding later beats the old deletion
+        let mut readded = phone.clone();
+        readded.add(entry_at("a", S2, 80), false).unwrap();
+        let m2 = m.merged_with(&readded, 100);
+        assert_eq!(m2.entries().len(), 2);
+        assert!(m2.tombstones().is_empty());
+    }
+
+    #[test]
+    fn merge_prefers_newest_edit_and_ties_keep_the_account() {
+        let old = vault_with(vec![entry_at("a", S1, 10)]);
+        let newer = vault_with(vec![entry_at("a", S2, 20)]);
+        let m = old.merged_with(&newer, 100);
+        assert_eq!(m.find("a").unwrap().secret().unwrap().to_base32(), S2);
+        assert!(m.same_content(&newer.merged_with(&old, 100)));
+
+        // deletion at exactly the same second as the last edit: keep the account
+        let mut deleted = vault_with(vec![entry_at("a", S1, 10)]);
+        deleted.tombstones.push(Tombstone {
+            name: "a".into(),
+            deleted_at: 10,
+        });
+        deleted.entries.clear();
+        let m = old.merged_with(&deleted, 100);
+        assert_eq!(m.entries().len(), 1);
+    }
+
+    #[test]
+    fn expired_tombstones_are_pruned() {
+        let mut v = Vault::new();
+        v.tombstones.push(Tombstone {
+            name: "old".into(),
+            deleted_at: 1,
+        });
+        v.tombstones.push(Tombstone {
+            name: "new".into(),
+            deleted_at: TOMBSTONE_TTL_SECS,
+        });
+        let m = v.merged_with(&Vault::new(), TOMBSTONE_TTL_SECS + 10);
+        let names: Vec<_> = m.tombstones().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["new"]);
+    }
+
+    #[test]
+    fn diff_reports_changes() {
+        let a = vault_with(vec![entry_at("a", S1, 10), entry_at("b", S1, 10)]);
+        let mut b = a.clone();
+        b.remove_at("a", 20).unwrap();
+        b.add(entry_at("b", S2, 30), true).unwrap();
+        b.add(entry_at("c", S2, 30), false).unwrap();
+        let d = a.diff_to(&b);
+        assert_eq!(d.added, ["c"]);
+        assert_eq!(d.updated, ["b"]);
+        assert_eq!(d.removed, ["a"]);
+        assert!(a.diff_to(&a).is_empty());
+    }
+
+    #[test]
+    fn encrypted_roundtrip_preserves_tombstones() {
+        let mut v = vault_with(vec![entry_at("a", S1, 10)]);
+        v.remove_at("a", 20).unwrap();
+        v.set_passphrase(Some(Zeroizing::new("correct horse".into())))
+            .unwrap();
+        let bytes = v.to_bytes().unwrap();
+        let back = Vault::from_bytes(&bytes, "t", pass("correct horse")).unwrap();
+        assert!(back.same_content(&v));
+        assert_eq!(back.tombstones().len(), 1);
     }
 }

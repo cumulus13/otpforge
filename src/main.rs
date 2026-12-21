@@ -24,6 +24,8 @@ use otpforge::secret::{Secret, DEFAULT_SECRET_BYTES, MAX_SECRET_BYTES, MIN_SECRE
 use otpforge::vault::{self, Entry, Vault};
 use otpforge::{backup, clipboard, qr, uri, Error, Result};
 
+mod sync_cmds;
+
 /// Secure 2FA (TOTP) authenticator and secret key generator.
 ///
 /// Save an account once with `otpforge add NAME`, then run `otpforge NAME`
@@ -45,6 +47,9 @@ struct Cli {
     /// Copy the code to the clipboard (only for `NAME`; subcommands take their own -c)
     #[arg(short = 'c', long)]
     copy: bool,
+    /// Do not sync with the remote for this run (same as OTPFORGE_NO_SYNC=1)
+    #[arg(long, global = true, env = "OTPFORGE_NO_SYNC")]
+    no_sync: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -67,6 +72,13 @@ enum Command {
     Code(CodeArgs),
     /// Verify a one-time code (exit status 0 = valid, 1 = invalid)
     Verify(VerifyArgs),
+    /// Import accounts from a file of otpauth:// URIs (one per line, `-` for stdin)
+    Import(ImportArgs),
+    /// Sync the vault with the configured remote (PostgreSQL or shared file)
+    Sync(sync_cmds::SyncArgs),
+    /// Configure and test the sync remote
+    #[command(subcommand)]
+    Remote(sync_cmds::RemoteCommand),
     /// Manage the vault file (location, encryption)
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -89,6 +101,8 @@ enum VaultCommand {
     Encrypt,
     /// Remove encryption from the vault
     Decrypt,
+    /// Change the passphrase (also re-encrypts the remote copy when sync is configured)
+    Passwd,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -192,7 +206,11 @@ struct RemoveArgs {
 #[derive(Args, Debug)]
 struct ExportArgs {
     /// Saved account name
-    name: String,
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    name: Option<String>,
+    /// Print the URIs of all accounts, one per line (they contain the secrets!)
+    #[arg(long, conflicts_with_all = ["qr", "qr_light"])]
+    all: bool,
     /// Also print the URI as a QR code in the terminal
     #[arg(long)]
     qr: bool,
@@ -345,6 +363,31 @@ fn new_passphrase() -> Result<Zeroizing<String>> {
     Ok(first)
 }
 
+/// New passphrase for `vault passwd`: `OTPFORGE_NEW_PASSPHRASE`, else asked twice.
+fn new_passphrase_for_change() -> Result<Zeroizing<String>> {
+    if let Ok(p) = std::env::var("OTPFORGE_NEW_PASSPHRASE") {
+        if !p.is_empty() {
+            return Ok(Zeroizing::new(p));
+        }
+    }
+    if !io::stdin().is_terminal() {
+        return Err(Error::Vault(
+            "new passphrase required: set OTPFORGE_NEW_PASSPHRASE or run in an interactive terminal"
+                .into(),
+        ));
+    }
+    eprint!("New vault passphrase: ");
+    io::stderr().flush()?;
+    let first = Zeroizing::new(rpassword::read_password()?);
+    eprint!("Repeat new passphrase: ");
+    io::stderr().flush()?;
+    let again = Zeroizing::new(rpassword::read_password()?);
+    if *first != *again {
+        return Err(Error::Vault("passphrases do not match".into()));
+    }
+    Ok(first)
+}
+
 fn vault_path(cli: &Cli) -> Result<PathBuf> {
     match &cli.vault {
         Some(p) => Ok(p.clone()),
@@ -366,6 +409,13 @@ fn load_vault(path: &Path) -> Result<Vault> {
         }
     }
     Vault::load(path, || ask_passphrase("Vault passphrase: "))
+}
+
+/// Loads the vault for reading and, with `auto_sync = always`, pulls remote changes first.
+fn load_vault_synced(path: &Path) -> Result<Vault> {
+    let mut vault = load_vault(path)?;
+    sync_cmds::auto_pull(&mut vault, path);
+    Ok(vault)
 }
 
 fn check_reserved(name: &str) -> Result<()> {
@@ -402,7 +452,7 @@ fn resolve(
 ) -> Result<(Secret, TotpParams)> {
     match name {
         Some(name) => {
-            let vault = load_vault(vault_file)?;
+            let vault = load_vault_synced(vault_file)?;
             let entry = vault.find(name)?;
             Ok((entry.secret()?, entry.params()?))
         }
@@ -520,6 +570,7 @@ fn add(args: &AddArgs, path: &Path) -> Result<()> {
     let mut vault = load_vault(path)?;
     vault.add(entry.clone(), args.force)?;
     vault.save(path)?;
+    sync_cmds::auto_push(&vault, path);
 
     let mut out = io::stdout().lock();
     writeln!(
@@ -546,7 +597,7 @@ fn add(args: &AddArgs, path: &Path) -> Result<()> {
 }
 
 fn list(args: &ListArgs, path: &Path) -> Result<()> {
-    let vault = load_vault(path)?;
+    let vault = load_vault_synced(path)?;
     if vault.entries().is_empty() {
         eprintln!("No accounts saved. Add one with `otpforge add NAME`.");
         return Ok(());
@@ -631,15 +682,30 @@ fn remove(args: &RemoveArgs, path: &Path) -> Result<()> {
     }
     vault.remove(&name)?;
     vault.save(path)?;
+    sync_cmds::auto_push(&vault, path);
     println!("Removed '{name}'.");
     Ok(())
 }
 
 fn export(args: &ExportArgs, path: &Path) -> Result<()> {
-    let vault = load_vault(path)?;
-    let entry = vault.find(&args.name)?;
-    let provisioning = entry.uri()?;
+    let vault = load_vault_synced(path)?;
     let mut out = io::stdout().lock();
+    if args.all {
+        if io::stdout().is_terminal() {
+            eprintln!(
+                "warning: these URIs contain your secrets; do not paste them anywhere untrusted"
+            );
+        }
+        for entry in vault.entries() {
+            writeln!(out, "{}", entry.uri()?)?;
+        }
+        return Ok(());
+    }
+    let name = args
+        .name
+        .as_deref()
+        .ok_or_else(|| Error::Usage("give an account name or --all".into()))?;
+    let provisioning = vault.find(name)?.uri()?;
     writeln!(out, "{provisioning}")?;
     if args.qr {
         writeln!(
@@ -651,8 +717,113 @@ fn export(args: &ExportArgs, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Args, Debug)]
+struct ImportArgs {
+    /// File with one otpauth:// URI per line (`-` reads standard input)
+    file: PathBuf,
+    /// Replace accounts that already exist instead of skipping them
+    #[arg(long)]
+    force: bool,
+}
+
+/// Account name derived from a URI: issuer (or account), lower-cased, only allowed characters.
+fn name_from_uri(parsed: &uri::ParsedUri) -> String {
+    let base = parsed
+        .issuer
+        .as_deref()
+        .or(parsed.account.as_deref())
+        .unwrap_or("imported");
+    let mut name: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    name = name.trim_matches('-').to_owned();
+    name.truncate(48);
+    if name.is_empty() || check_reserved(&name).is_err() {
+        name = format!("acct-{name}").trim_end_matches('-').to_owned();
+    }
+    name
+}
+
+fn import(args: &ImportArgs, path: &Path) -> Result<()> {
+    let text = if args.file.as_os_str() == "-" {
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut io::stdin().lock(), &mut buf)?;
+        Zeroizing::new(buf)
+    } else {
+        Zeroizing::new(std::fs::read_to_string(&args.file)?)
+    };
+    let mut vault = load_vault(path)?;
+    let now = unix_now()?;
+    let (mut added, mut skipped) = (Vec::new(), 0usize);
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parsed =
+            uri::parse_totp_uri(line).map_err(|e| Error::Usage(format!("line {}: {e}", n + 1)))?;
+        let base = name_from_uri(&parsed);
+        let mut name = base.clone();
+        let mut suffix = 1;
+        while vault
+            .find(&name)
+            .is_ok_and(|e| e.name.eq_ignore_ascii_case(&name))
+            && !args.force
+        {
+            suffix += 1;
+            if suffix > 99 {
+                break;
+            }
+            name = format!("{base}-{suffix}");
+        }
+        // The secret is the identity of a credential; labels may differ between exports.
+        let same_secret = vault
+            .entries()
+            .iter()
+            .any(|e| e.secret().map(|s| s == parsed.secret).unwrap_or(false));
+        if same_secret && !args.force {
+            skipped += 1;
+            continue;
+        }
+        let entry = Entry::new(
+            &name,
+            &parsed.secret,
+            parsed.issuer.as_deref(),
+            parsed.account.as_deref(),
+            parsed.params,
+            now,
+        )?;
+        vault.add(entry, args.force)?;
+        added.push(name);
+    }
+    if added.is_empty() {
+        println!("Nothing imported ({skipped} duplicate(s) skipped).");
+        return Ok(());
+    }
+    vault.save(path)?;
+    sync_cmds::auto_push(&vault, path);
+    println!(
+        "Imported {} account(s): {}{}",
+        added.len(),
+        added.join(", "),
+        if skipped > 0 {
+            format!(" ({skipped} duplicate(s) skipped)")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
 fn show(name: &str, path: &Path, copy: bool, verbose: bool) -> Result<()> {
-    let vault = load_vault(path)?;
+    let vault = load_vault_synced(path)?;
     let entry = vault.find(name)?;
     print_code(entry, unix_now()?, verbose, copy)
 }
@@ -663,7 +834,7 @@ fn code(args: &CodeArgs, path: &Path) -> Result<()> {
         None => unix_now()?,
     };
     if let Some(name) = &args.name {
-        let vault = load_vault(path)?;
+        let vault = load_vault_synced(path)?;
         return print_code(vault.find(name)?, now, args.verbose, args.copy);
     }
     let secret = read_secret(&args.source)?;
@@ -732,6 +903,7 @@ fn generate(args: &GenerateArgs, vault_file: &Path) -> Result<()> {
         let mut vault = load_vault(vault_file)?;
         vault.add(entry, args.force)?;
         vault.save(vault_file)?;
+        sync_cmds::auto_push(&vault, vault_file);
     }
     if let Some(path) = &args.qr_svg {
         write_private(path, &qr::render_svg(&provisioning)?, args.force)?;
@@ -811,7 +983,26 @@ fn vault_cmd(cmd: &VaultCommand, path: &Path) -> Result<()> {
             }
             vault.set_passphrase(Some(new_passphrase()?))?;
             vault.save(path)?;
+            sync_cmds::auto_push(&vault, path);
             println!("Vault encrypted: {}", path.display());
+            Ok(())
+        }
+        VaultCommand::Passwd => {
+            let vault = load_vault(path)?;
+            if !vault.is_encrypted() {
+                return Err(Error::Vault(
+                    "the vault is not encrypted; use `otpforge vault encrypt` first".into(),
+                ));
+            }
+            let new = new_passphrase_for_change()?;
+            // Validate the new passphrase before anything is touched.
+            let mut probe = vault.clone();
+            probe.set_passphrase(Some(new.clone()))?;
+            match sync_cmds::rotate(&vault, path, &new)? {
+                Some(_) => {}
+                None => probe.save(path)?,
+            }
+            println!("Passphrase changed: {}", path.display());
             Ok(())
         }
         VaultCommand::Decrypt => {
@@ -821,6 +1012,7 @@ fn vault_cmd(cmd: &VaultCommand, path: &Path) -> Result<()> {
             }
             vault.set_passphrase(None)?;
             vault.save(path)?;
+            sync_cmds::auto_push(&vault, path);
             println!(
                 "Vault decrypted (now protected by file permissions only): {}",
                 path.display()
@@ -842,12 +1034,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
         ));
     }
     let path = vault_path(&cli)?;
+    if cli.no_sync {
+        sync_cmds::disable_auto_sync();
+    }
     match &cli.command {
         Command::Add(a) => add(a, &path)?,
         Command::List(a) => list(a, &path)?,
         Command::Remove(a) => remove(a, &path)?,
         Command::Export(a) => export(a, &path)?,
         Command::Generate(a) => generate(a, &path)?,
+        Command::Import(a) => import(a, &path)?,
+        Command::Sync(a) => sync_cmds::sync_cmd(a, &path)?,
+        Command::Remote(c) => sync_cmds::remote_cmd(c, &path)?,
         Command::Code(a) => code(a, &path)?,
         Command::Verify(a) => return verify(a, &path),
         Command::Vault(c) => vault_cmd(c, &path)?,
@@ -859,6 +1057,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 match arg.as_str() {
                     "-c" | "--copy" => copy = true,
                     "-v" | "--verbose" => verbose = true,
+                    "--no-sync" => sync_cmds::disable_auto_sync(),
                     opt if opt.starts_with('-') => {
                         return Err(Error::Usage(format!(
                             "unknown option '{opt}'; run `otpforge --help`"

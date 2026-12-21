@@ -29,7 +29,9 @@ pub mod clipboard;
 pub mod error;
 pub mod otp;
 pub mod qr;
+pub mod remote;
 pub mod secret;
+pub mod sync;
 pub mod uri;
 pub mod vault;
 

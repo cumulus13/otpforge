@@ -94,6 +94,15 @@ pub enum Error {
     /// Clipboard unavailable or failed.
     #[error("clipboard error: {0}")]
     Clipboard(String),
+    /// Remote storage or sync problem.
+    #[error("remote error: {0}")]
+    Remote(String),
+    /// The remote copy changed while we were updating it (optimistic-lock failure).
+    #[error("remote vault was modified concurrently")]
+    Conflict,
+    /// Syncing needs an encrypted vault.
+    #[error("the vault must be encrypted before it can be synced: run `otpforge vault encrypt`")]
+    NeedsEncryption,
     /// I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

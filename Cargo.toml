@@ -1,13 +1,12 @@
 [package]
 name = "otpforge"
-version = "0.1.14"
+version = "0.2.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Hadi Cahyadi <cumulus13@gmail.com>"]
-description = "2FA/TOTP authenticator and secret key generator: encrypted local vault, otpauth:// URIs, QR codes, backup codes"
+description = "2FA/TOTP authenticator and key generator with end-to-end encrypted vault sync (PostgreSQL + TLS, file), otpauth:// URIs, QR codes and backup codes"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cumulus13/otpforge"
-homepage = "https://github.com/cumulus13/otpforge"
 documentation = "https://docs.rs/otpforge"
 readme = "README.md"
 keywords = ["2fa", "totp", "authenticator", "otp", "cli"]
@@ -26,6 +25,11 @@ path = "src/main.rs"
 name = "otp"
 path = "src/bin/otp.rs"
 
+[features]
+default = ["postgres"]
+# PostgreSQL sync backend (rustls, no OpenSSL). Disable with --no-default-features for a slimmer build.
+postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
+
 [dependencies]
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
@@ -38,6 +42,11 @@ data-encoding = "2"
 getrandom = "0.3"
 hmac = "0.12"
 percent-encoding = "2"
+postgres = { version = "0.19", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+shlex = "1"
+tokio-postgres-rustls = { version = "0.13", optional = true }
+webpki-roots = { version = "1", optional = true }
 rpassword = "7"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }

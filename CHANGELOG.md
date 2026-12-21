@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Added
+- **Sync between devices**: `otpforge sync` (`--dry-run`, `--status`) merges the local vault with a remote, both
+  ways. Backends: **PostgreSQL** (default feature `postgres`; TLS via rustls with `disable`, `require`, `verify-ca`,
+  `verify-full`, custom CA, mutual TLS) and a **shared file** (NAS, Syncthing, Dropbox).
+- `otpforge remote set|show|test|init|unset|path` to configure and check the remote; `remote init --print-sql`
+  for least-privilege setups; `--url postgres://…` (passwords in URLs are rejected), `--password-cmd` for password
+  managers and cloud IAM tokens, `OTPFORGE_REMOTE_PASSWORD` / `PGPASSWORD`.
+- Auto-sync (`--auto-sync off|write|always`), offline-first with bounded timeouts; `--no-sync` / `OTPFORGE_NO_SYNC`.
+- Optimistic locking with jittered retries: concurrent devices never overwrite each other (tested with 8 devices).
+- `otpforge vault passwd` to change the passphrase, re-encrypting the remote copy and guiding other devices.
+- `otpforge import FILE|-` and `otpforge export --all` for migration and backups.
+- `scripts/test-postgres-tls.sh` (throw-away TLS cluster) and PostgreSQL integration tests; CI jobs for the
+  PostgreSQL integration test and for the build without the `postgres` feature.
+- Documentation: `docs/USAGE.md`, `docs/SYNC.md`, expanded `SECURITY.md`, `CONTRIBUTING.md`, diagrams.
+
+### Changed
+- **Vault format version 2** adds per-account modification times and deletion markers (tombstones) so deletions
+  propagate. Version 1 vaults are read transparently and upgraded on the next write; **older program versions
+  cannot read version 2 vaults**: update every device.
+- Minimum supported Rust version is now 1.88 (PostgreSQL/TLS dependencies). Build with `--no-default-features`
+  for a smaller binary without PostgreSQL support.
+- `import` detects duplicates by secret (labels may differ between exports).
+
+### Security
+- Sync refuses to upload plaintext vaults and refuses plaintext remote data; remote credentials are never stored.
+
 ## [0.1.14] - 2026-10-29
 
 ### Fixed

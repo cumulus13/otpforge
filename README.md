@@ -10,15 +10,25 @@
   <img src="https://raw.githubusercontent.com/cumulus13/otpforge/master/logo.png?raw=true" width="400" alt="Logo">
 </p>
 
-Secure 2FA (TOTP) secret key generator for the command line — and a small Rust library.
-Generates a secret, the `otpauth://` provisioning URI, a QR code (terminal or SVG), and single-use
-backup codes. Also computes and verifies one-time codes (RFC 4226 / RFC 6238).
+Secure 2FA (TOTP) authenticator and secret key generator for the command line — and a small Rust library.
+Save your accounts once, get login codes with `otpforge NAME`, and **keep every device in sync** through an
+end-to-end encrypted vault stored in your own PostgreSQL (TLS, Tailscale, AWS/GCP/Azure) or a shared file.
+It also generates new secrets: the `otpauth://` provisioning URI, a QR code (terminal or SVG) and single-use
+backup codes, and computes/verifies one-time codes (RFC 4226 / RFC 6238).
+
+**Documentation:** [Usage guide](docs/USAGE.md) · [Syncing across devices](docs/SYNC.md) ·
+[Security policy and design](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 ## Features
 
 - **Authenticator mode**: save accounts once (`otpforge add pypi ...`), get login codes any time (`otpforge pypi`)
 - Accepts the Base32 secret *or* the full `otpauth://` URI from a service's QR code
 - Local vault with optional passphrase encryption (Argon2id + ChaCha20-Poly1305), atomic writes, mode `0600`
+- **Sync between devices** (`otpforge sync`, optional auto-sync): PostgreSQL with TLS (`verify-full`, `verify-ca`,
+  mutual TLS) or a shared file; the remote only ever stores ciphertext; per-account merge with deletions;
+  optimistic locking, offline-first, bounded timeouts; passphrase rotation across devices (`vault passwd`)
+- Credentials never stored in config: environment, `password_cmd` (password manager, cloud IAM token) or prompt
+- `import` / `export --all` for migration and backups
 - Secret generator: OS CSPRNG, `otpauth://` URI, QR code (terminal or SVG), backup codes
 - SHA-1 / SHA-256 / SHA-512, 6–8 digits, custom period; RFC 4226 / RFC 6238 test vectors
 - Secrets zeroized on drop, redacted in `Debug`, constant-time code comparison, no `unsafe`
@@ -46,7 +56,7 @@ Pick the one that matches `uname -m` inside Termux:
 | `i686`              | `i686-linux-android`        | x86          |
 
 ```sh
-VER=v0.1.9   # see the Releases page for the latest tag
+VER=v0.2.0   # see the Releases page for the latest tag
 case "$(uname -m)" in
   aarch64)         T=aarch64-linux-android ;;
   armv7l|armv8l)   T=armv7-linux-androideabi ;;
@@ -62,6 +72,37 @@ For `-c/--copy` install the clipboard helper: `pkg install termux-api` and the T
 The vault lives in `~/.config/otpforge/vault.json` inside Termux; run `otpforge vault encrypt` since phone
 backups and other apps with storage access may reach it. Android binaries use Android's libc (bionic) and run in
 Termux or `adb shell`, not inside glibc chroots/proot distributions (use the `linux` archives there).
+
+## Sync across devices
+
+Configure a remote once; every device then holds the same accounts, and each keeps a full local copy so codes
+work offline.
+
+```sh
+# first device
+otpforge vault encrypt                       # sync only ever uploads the encrypted vault
+otpforge remote set --host db.example.com --user otp --db otpforge --sslmode verify-full \
+    --password-cmd "pass show otpforge-db"
+otpforge remote init && otpforge sync
+
+# any other device: no re-registration, just the same remote and passphrase
+otpforge remote set --host db.example.com --user otp --db otpforge --password-cmd "pass show otpforge-db"
+otpforge sync && otpforge pypi
+```
+
+Changes made with `add`, `remove`, `import`, ... are pushed automatically afterwards (`--auto-sync off|write|always`).
+
+```mermaid
+flowchart LR
+    a["Laptop<br/>encrypted vault"] <-->|"TLS 1.2/1.3<br/>(inside Tailscale / VPN)"| db[("PostgreSQL<br/>ciphertext + revision")]
+    b["Phone / Termux<br/>encrypted vault"] <-->|TLS| db
+    c["Server<br/>encrypted vault"] <-->|TLS| db
+```
+
+The database never sees secrets, account names or your passphrase. Setup for Tailscale, AWS RDS, Google Cloud
+SQL and Azure, TLS modes, mutual TLS, conflict rules and troubleshooting: **[docs/SYNC.md](docs/SYNC.md)**.
+There is no QUIC transport (PostgreSQL does not speak QUIC); TLS over WireGuard/Tailscale plus end-to-end
+encryption covers the same need.
 
 ## Quick start: use it as your authenticator (e.g. PyPI)
 
@@ -205,11 +246,17 @@ A fresh salt and nonce are generated on every save, and files are replaced atomi
 ```mermaid
 flowchart BT
     cli["main.rs / bin/otp.rs<br/>CLI (clap)"] --> vault
+    cli --> sync
+    cli --> remote
     cli --> uri
     cli --> qr
     cli --> backup
     cli --> clipboard
     cli --> otp
+    sync --> vault
+    sync --> remote
+    remote --> pg["remote/postgres<br/>(feature postgres)"]
+    remote --> file["remote/file"]
     vault --> uri
     vault --> otp
     vault --> secret
@@ -263,12 +310,17 @@ assert_eq!(otp::verify(&secret, &code, 1_700_000_000, &params, 1)?, Some(0));
 - The generated secret and backup codes are printed to stdout; treat the terminal, logs and files accordingly.
 - Prefer the interactive prompt, `--secret-stdin` or `OTPFORGE_SECRET` over passing secrets as arguments.
 - Encrypted vaults use Argon2id (64 MiB, 3 passes) and ChaCha20-Poly1305 with a fresh salt and nonce on every save; a wrong passphrase and a tampered file are indistinguishable by design.
+- Sync uploads only the passphrase-encrypted vault, refuses plaintext vaults, and takes database credentials
+  from the environment, a password command or a prompt, never from a file. Prefer `verify-full` TLS.
+  Details and threat model: [SECURITY.md](SECURITY.md) and [docs/SYNC.md](docs/SYNC.md).
 - Keeping password and 2FA codes on the same machine weakens 2FA; consider a separate device for high-value accounts.
 - Store backup codes offline. See [SECURITY.md](SECURITY.md) to report vulnerabilities.
 
 ## Minimum supported Rust version
 
-Rust 1.85. MSRV bumps are treated as minor-version changes.
+Rust 1.88 (with the default `postgres` feature). MSRV bumps are treated as minor-version changes.
+Build without PostgreSQL support (about 1.6 MB instead of 3.5 MB, file sync only) with
+`cargo install otpforge --no-default-features`.
 
 ## License
 

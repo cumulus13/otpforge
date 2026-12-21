@@ -67,16 +67,64 @@ jobs:
       - run: cargo test --doc
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV (1.88)
     runs-on: ubuntu-latest
+    env:
+      # Cargo.lock is not committed: resolve to dependency versions that support our MSRV.
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - uses: actions/checkout@v5
       # Pinned via the `toolchain` input (not the action ref) so Dependabot cannot bump it.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.85.0"
+          toolchain: "1.88.0"
       - uses: Swatinem/rust-cache@v2
+      - run: cargo generate-lockfile
       - run: cargo check --all-targets
+
+  no-postgres:
+    name: Build without PostgreSQL support
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo test --no-default-features
+
+  postgres:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: otp
+          POSTGRES_PASSWORD: ci-password
+          POSTGRES_DB: otpforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U otp -d otpforge"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Plain TCP here; the TLS modes (verify-full, verify-ca, mTLS) are covered in docs/SYNC.md
+      # and by scripts/test-postgres-tls.sh.
+      - run: cargo test --test postgres -- --nocapture
+        env:
+          OTPFORGE_TEST_PG_HOST: localhost
+          OTPFORGE_TEST_PG_PORT: "5432"
+          OTPFORGE_TEST_PG_USER: otp
+          OTPFORGE_TEST_PG_DB: otpforge
+          OTPFORGE_TEST_PG_SSLMODE: disable
+          OTPFORGE_REMOTE_PASSWORD: ci-password
 
   cross-check:
     name: Check (${{ matrix.target }})
@@ -86,8 +134,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-latest, target: x86_64-unknown-freebsd }
-          - { os: ubuntu-latest, target: x86_64-unknown-netbsd }
+          # No C cross-compiler for the BSDs here, so check the pure-Rust build (file sync only).
+          - { os: ubuntu-latest, target: x86_64-unknown-freebsd, flags: --no-default-features }
+          - { os: ubuntu-latest, target: x86_64-unknown-netbsd, flags: --no-default-features }
           - { os: windows-latest, target: i686-pc-windows-msvc }
           - { os: windows-latest, target: aarch64-pc-windows-msvc }
           - { os: macos-latest, target: x86_64-apple-darwin }
@@ -97,7 +146,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo check --target ${{ matrix.target }} ${{ matrix.flags }}
 
   android:
     name: Android (${{ matrix.target }})
@@ -152,7 +204,7 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, msrv, cross-check, android, docs, package]
+    needs: [fmt, clippy, test, msrv, no-postgres, postgres, cross-check, android, docs, package]
     runs-on: ubuntu-latest
     steps:
       - name: Verify all jobs succeeded
