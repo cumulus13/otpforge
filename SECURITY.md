@@ -20,7 +20,7 @@ Security fixes are released for the latest minor version only.
 | Secrets at rest (remote) | The remote stores exactly the encrypted vault file. Plaintext vaults are never uploaded and a plaintext remote copy is refused. |
 | Secrets in transit | End-to-end encryption above, plus TLS 1.2/1.3 (rustls) to PostgreSQL with `verify-full`/`verify-ca` server authentication and optional client certificates. |
 | Secrets in memory | Zeroized on drop (`zeroize`); `Debug` output is redacted; no `unsafe` code in the library. |
-| Remote credentials | Never written to disk by otpforge. Read from the environment, a user-supplied command (no shell) or a hidden prompt. URLs containing passwords are rejected. |
+| Remote credentials | Never written to a config file. Read from the environment, a user-supplied program (no shell), the device's own encrypted vault (`remote set --password`: stored in the Argon2id/ChaCha20-Poly1305 protected data, excluded from every upload, removed by `vault decrypt`) or a hidden prompt. URLs containing passwords are rejected; `--password-cmd` must name an installed program. |
 | Files | Vault, remote config, SVG output: mode `0600`, directories `0700` (Unix); written atomically via temp file + rename. A warning is printed if the vault is group/world accessible. |
 | Codes | Constant-time comparison when verifying. |
 | Backup codes | OS CSPRNG, unbiased alphabet without look-alike characters. |

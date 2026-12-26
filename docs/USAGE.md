@@ -41,7 +41,7 @@ Default vault locations: Linux/BSD/Termux `~/.config/otpforge/vault.json`, macOS
 | `OTPFORGE_PASSPHRASE` | all, when the vault is encrypted | Vault passphrase, for scripts. Without it you are prompted (hidden) on a terminal. |
 | `OTPFORGE_NEW_PASSPHRASE` | `vault passwd` | The new passphrase, for scripts. |
 | `OTPFORGE_SECRET` | `code`, `verify` without a name | Base32 secret. |
-| `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD` | sync | Database password or token. |
+| `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD` | sync | Database password or token. Overrides a stored password and `--password-cmd`. |
 | `OTPFORGE_NO_SYNC` | all | Disable sync for the run. |
 
 Environment variables are visible to other processes of the same user; for long-lived secrets prefer the
@@ -157,6 +157,7 @@ otpforge vault path        # print the location
 otpforge vault encrypt     # protect with a passphrase (min. 8 characters; asked twice)
 otpforge vault decrypt     # remove the passphrase (disables sync)
 otpforge vault passwd      # change the passphrase; also re-encrypts the remote copy if sync is configured
+                           # several devices? run it on each one, same new passphrase (see SYNC.md)
 ```
 
 Encryption is Argon2id (64 MiB, 3 passes) → ChaCha20-Poly1305 with a fresh salt and nonce on every save.
@@ -166,6 +167,9 @@ Encryption is Argon2id (64 MiB, 3 passes) → ChaCha20-Poly1305 with a fresh sal
 
 ```sh
 otpforge remote set …      # configure PostgreSQL or a shared file     (see SYNC.md for every option)
+#   otpforge remote set --host db.example.com:5432 --user otp --db otpforge --password
+#       --host takes a name or IP, optionally with :port; --password stores the database password
+#       in the encrypted vault (this device only); --password-cmd PROGRAM runs a program that prints it
 otpforge remote show       # configuration (never prints secrets)
 otpforge remote test       # connectivity, TLS, server version, stored row
 otpforge remote init       # create the table  (--print-sql prints SQL for a DBA)
@@ -239,6 +243,21 @@ into an encrypted archive.
 for `-c`.
 
 ## FAQ
+
+**Which password is which?** The *vault passphrase* opens your vault (same on every device). The *database
+password* only logs in to PostgreSQL for sync. Your 2FA secrets are the data inside. See
+[SYNC.md](SYNC.md#three-different-secrets-do-not-mix-them-up).
+
+**How do I change the vault passphrase when several devices sync?** Run `otpforge vault passwd` on one device,
+then on every other device enter the same new passphrase. Step by step with the messages you will see:
+[SYNC.md](SYNC.md#changing-the-vault-passphrase-on-several-devices).
+
+**What goes into `--password-cmd`?** A *program* that prints the password, such as `pass show name`
+(`pass` is a Unix tool you may not have). To give the password itself, use `otpforge remote set --password`
+(stored in the encrypted vault, works on every platform) or the `OTPFORGE_REMOTE_PASSWORD` variable.
+
+**`No such host is known` / `failed to lookup address information`.** The host name does not resolve. Use
+`otpforge remote show` to see what was saved; `--host` is a name or IP, optionally `host:port`.
 
 **The code is rejected by the site.** Check the device clock (TOTP depends on it; `verify --window` can
 tell drift apart). Make sure digits/period/algorithm match what the service uses (the URI carries them).

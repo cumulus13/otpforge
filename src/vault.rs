@@ -226,18 +226,35 @@ pub struct Tombstone {
     pub deleted_at: u64,
 }
 
+/// Data that belongs to this device only. It is stored inside the encrypted local vault but
+/// is never part of what sync uploads.
+#[derive(Default, Deserialize)]
+struct LocalData {
+    #[serde(default)]
+    remote_password: Option<Zeroizing<String>>,
+}
+
+#[derive(Serialize)]
+struct LocalDataRef<'a> {
+    remote_password: Option<&'a str>,
+}
+
 #[derive(Default, Deserialize)]
 struct Payload {
     #[serde(default)]
     entries: Vec<Entry>,
     #[serde(default)]
     tombstones: Vec<Tombstone>,
+    #[serde(default)]
+    local: LocalData,
 }
 
 #[derive(Serialize)]
 struct PayloadRef<'a> {
     entries: &'a [Entry],
     tombstones: &'a [Tombstone],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local: Option<LocalDataRef<'a>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -337,11 +354,17 @@ fn decrypt(file: &FileFormat, passphrase: &str) -> Result<Payload> {
         Ok(Payload {
             entries: serde_json::from_slice(&plain)?,
             tombstones: Vec::new(),
+            local: LocalData::default(),
         })
     }
 }
 
-fn encrypt(entries: &[Entry], tombstones: &[Tombstone], passphrase: &str) -> Result<FileFormat> {
+fn encrypt(
+    entries: &[Entry],
+    tombstones: &[Tombstone],
+    local: Option<LocalDataRef<'_>>,
+    passphrase: &str,
+) -> Result<FileFormat> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut salt).map_err(|e| Error::Rng(e.to_string()))?;
@@ -357,6 +380,7 @@ fn encrypt(entries: &[Entry], tombstones: &[Tombstone], passphrase: &str) -> Res
     let plain = Zeroizing::new(serde_json::to_vec(&PayloadRef {
         entries,
         tombstones,
+        local,
     })?);
     let ciphertext = cipher
         .encrypt(
@@ -432,6 +456,8 @@ pub struct Vault {
     entries: Vec<Entry>,
     tombstones: Vec<Tombstone>,
     passphrase: Option<Zeroizing<String>>,
+    /// Database password kept for this device only (never synced).
+    remote_password: Option<Zeroizing<String>>,
 }
 
 impl fmt::Debug for Vault {
@@ -497,21 +523,43 @@ impl Vault {
                 entries: payload.entries,
                 tombstones: payload.tombstones,
                 passphrase: Some(passphrase),
+                remote_password: payload.local.remote_password,
             })
         } else {
             Ok(Self {
                 entries: file.entries,
                 tombstones: file.tombstones,
                 passphrase: None,
+                remote_password: None,
             })
         }
     }
 
-    /// Serialises the vault exactly as it is written to disk (encrypted when a
-    /// passphrase is set). Salt and nonce are regenerated on every call.
+    /// Serialises the vault exactly as it is written to the local disk (encrypted when a
+    /// passphrase is set, including this device's stored remote password). Salt and nonce
+    /// are regenerated on every call.
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.serialize(true)
+    }
+
+    /// Serialises the vault for upload to a sync remote: like [`Vault::to_bytes`] but without
+    /// anything that belongs to this device only.
+    pub fn to_remote_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.serialize(false)
+    }
+
+    fn serialize(&self, with_local: bool) -> Result<Zeroizing<Vec<u8>>> {
         let file = match &self.passphrase {
-            Some(p) => encrypt(&self.entries, &self.tombstones, p)?,
+            Some(p) => {
+                let local = if with_local {
+                    self.remote_password.as_ref().map(|pw| LocalDataRef {
+                        remote_password: Some(pw.as_str()),
+                    })
+                } else {
+                    None
+                };
+                encrypt(&self.entries, &self.tombstones, local, p)?
+            }
             None => FileFormat {
                 version: FORMAT_VERSION,
                 encrypted: false,
@@ -568,7 +616,32 @@ impl Vault {
                 )));
             }
         }
+        if passphrase.is_none() {
+            // A plaintext vault must never hold credentials.
+            self.remote_password = None;
+        }
         self.passphrase = passphrase;
+        Ok(())
+    }
+
+    /// The database password stored for this device, if any.
+    pub fn remote_password(&self) -> Option<&Zeroizing<String>> {
+        self.remote_password.as_ref()
+    }
+
+    /// Stores (or clears) the database password inside the encrypted vault. It stays on
+    /// this device: sync never uploads it.
+    pub fn set_remote_password(&mut self, password: Option<Zeroizing<String>>) -> Result<()> {
+        if password.is_some() && self.passphrase.is_none() {
+            return Err(Error::Vault(
+                "the vault must be encrypted before a password can be stored in it: run `otpforge vault encrypt`"
+                    .into(),
+            ));
+        }
+        if password.as_ref().is_some_and(|p| p.is_empty()) {
+            return Err(Error::Vault("the password must not be empty".into()));
+        }
+        self.remote_password = password;
         Ok(())
     }
 
@@ -750,6 +823,7 @@ impl Vault {
             entries,
             tombstones,
             passphrase: self.passphrase.clone(),
+            remote_password: self.remote_password.clone(),
         }
     }
 }
@@ -1101,5 +1175,46 @@ mod tests {
         let back = Vault::from_bytes(&bytes, "t", pass("correct horse")).unwrap();
         assert!(back.same_content(&v));
         assert_eq!(back.tombstones().len(), 1);
+    }
+
+    #[test]
+    fn stored_remote_password_stays_local() {
+        let mut v = vault_with(vec![entry_at("a", S1, 10)]);
+        // plaintext vaults cannot hold credentials
+        assert!(v
+            .set_remote_password(Some(Zeroizing::new("db-secret".into())))
+            .is_err());
+        v.set_passphrase(Some(Zeroizing::new("correct horse".into())))
+            .unwrap();
+        assert!(v
+            .set_remote_password(Some(Zeroizing::new(String::new())))
+            .is_err());
+        v.set_remote_password(Some(Zeroizing::new("db-secret".into())))
+            .unwrap();
+
+        // local save keeps it, remote upload never contains it
+        let local = v.to_bytes().unwrap();
+        let back = Vault::from_bytes(&local, "t", pass("correct horse")).unwrap();
+        assert_eq!(back.remote_password().unwrap().as_str(), "db-secret");
+        let remote = v.to_remote_bytes().unwrap();
+        let back = Vault::from_bytes(&remote, "t", pass("correct horse")).unwrap();
+        assert!(back.remote_password().is_none());
+        assert!(back.same_content(&v));
+        assert!(
+            !String::from_utf8_lossy(&local).contains("db-secret"),
+            "must be encrypted"
+        );
+
+        // merging keeps this device's password; decrypting the vault drops it
+        let other = vault_with(vec![entry_at("b", S2, 20)]);
+        assert_eq!(
+            v.merged_with(&other, 100)
+                .remote_password()
+                .unwrap()
+                .as_str(),
+            "db-secret"
+        );
+        v.set_passphrase(None).unwrap();
+        assert!(v.remote_password().is_none());
     }
 }

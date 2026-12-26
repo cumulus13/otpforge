@@ -27,7 +27,8 @@ backup codes, and computes/verifies one-time codes (RFC 4226 / RFC 6238).
 - **Sync between devices** (`otpforge sync`, optional auto-sync): PostgreSQL with TLS (`verify-full`, `verify-ca`,
   mutual TLS) or a shared file; the remote only ever stores ciphertext; per-account merge with deletions;
   optimistic locking, offline-first, bounded timeouts; passphrase rotation across devices (`vault passwd`)
-- Credentials never stored in config: environment, `password_cmd` (password manager, cloud IAM token) or prompt
+- Database password never stored in config files: keep it in the encrypted vault (`remote set --password`, works on
+  every platform), or use an environment variable, a password-manager/IAM command (`--password-cmd`) or a prompt
 - `import` / `export --all` for migration and backups
 - Secret generator: OS CSPRNG, `otpauth://` URI, QR code (terminal or SVG), backup codes
 - SHA-1 / SHA-256 / SHA-512, 6–8 digits, custom period; RFC 4226 / RFC 6238 test vectors
@@ -81,13 +82,12 @@ work offline.
 ```sh
 # first device
 otpforge vault encrypt                       # sync only ever uploads the encrypted vault
-otpforge remote set --host db.example.com --user otp --db otpforge --sslmode verify-full \
-    --password-cmd "pass show otpforge-db"
+otpforge remote set --host db.example.com:5432 --user otp --db otpforge --sslmode verify-full --password
 otpforge remote init && otpforge sync
 
 # any other device: no re-registration, just the same remote and passphrase
-otpforge remote set --host db.example.com --user otp --db otpforge --password-cmd "pass show otpforge-db"
-otpforge sync && otpforge pypi
+otpforge remote set --host db.example.com:5432 --user otp --db otpforge --sslmode verify-full
+otpforge sync && otpforge pypi          # asks for the vault passphrase and the database password
 ```
 
 Changes made with `add`, `remove`, `import`, ... are pushed automatically afterwards (`--auto-sync off|write|always`).
@@ -311,7 +311,7 @@ assert_eq!(otp::verify(&secret, &code, 1_700_000_000, &params, 1)?, Some(0));
 - Prefer the interactive prompt, `--secret-stdin` or `OTPFORGE_SECRET` over passing secrets as arguments.
 - Encrypted vaults use Argon2id (64 MiB, 3 passes) and ChaCha20-Poly1305 with a fresh salt and nonce on every save; a wrong passphrase and a tampered file are indistinguishable by design.
 - Sync uploads only the passphrase-encrypted vault, refuses plaintext vaults, and takes database credentials
-  from the environment, a password command or a prompt, never from a file. Prefer `verify-full` TLS.
+  from the environment, a password command, this device's encrypted vault or a prompt, never from a config file. Prefer `verify-full` TLS.
   Details and threat model: [SECURITY.md](SECURITY.md) and [docs/SYNC.md](docs/SYNC.md).
 - Keeping password and 2FA codes on the same machine weakens 2FA; consider a separate device for high-value accounts.
 - Store backup codes offline. See [SECURITY.md](SECURITY.md) to report vulnerabilities.

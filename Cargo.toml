@@ -1,6 +1,6 @@
 [package]
 name = "otpforge"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Hadi Cahyadi <cumulus13@gmail.com>"]
@@ -54,7 +54,7 @@ serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
 
 [profile.dev.package.argon2]
 opt-level = 3

@@ -141,7 +141,8 @@ pub fn sync(
                         "the remote vault cannot be decrypted with this vault's passphrase \
                          (another device uses a different one, or the data is corrupted); \
                          if you changed the passphrase elsewhere, run `otpforge vault passwd` \
-                         and enter the new one"
+                         and enter the new one (if you no longer know the old one, delete this \
+                         device's vault, see `otpforge vault path`, and run `otpforge sync` to join again)"
                             .into(),
                     )
                 })?;
@@ -183,7 +184,8 @@ pub fn sync(
         }
 
         if remote_changed {
-            let bytes = merged.to_bytes()?;
+            // Never upload anything that belongs to this device only (e.g. the stored DB password).
+            let bytes = merged.to_remote_bytes()?;
             match remote.store(&bytes, expected) {
                 Ok(version) => report.remote_version = Some(version),
                 Err(Error::Conflict) => continue,
@@ -623,5 +625,40 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&rp).unwrap(), before);
+    }
+
+    #[test]
+    fn device_local_data_is_never_uploaded_but_survives_sync() {
+        let dir = Dir::new("local-data");
+        let rp = dir.file("remote.json");
+        let pa = dir.file("a.json");
+        let mut a = device("correct horse");
+        a.add(entry("one", S1, 10), false).unwrap();
+        a.set_remote_password(Some(Zeroizing::new("db-secret".into())))
+            .unwrap();
+        sync(&mut a, &pa, remote_at(rp.clone()).as_mut(), &opts(11)).unwrap();
+
+        // the uploaded copy has no password, even after decryption
+        let raw = std::fs::read(&rp).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("db-secret"));
+        let uploaded =
+            Vault::from_bytes(&raw, "r", || Ok(Zeroizing::new("correct horse".into()))).unwrap();
+        assert!(uploaded.remote_password().is_none());
+
+        // another device pushes a change; after merging, A still has its own password
+        let mut b = device("correct horse");
+        b.add(entry("two", S2, 12), false).unwrap();
+        sync(
+            &mut b,
+            &dir.file("b.json"),
+            remote_at(rp.clone()).as_mut(),
+            &opts(13),
+        )
+        .unwrap();
+        assert!(b.remote_password().is_none());
+        sync(&mut a, &pa, remote_at(rp).as_mut(), &opts(14)).unwrap();
+        assert_eq!(a.entries().len(), 2);
+        let reloaded = Vault::load(&pa, || Ok(Zeroizing::new("correct horse".into()))).unwrap();
+        assert_eq!(reloaded.remote_password().unwrap().as_str(), "db-secret");
     }
 }

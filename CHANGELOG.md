@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-27
+
 ## [0.2.4] - 2026-12-20
 
 ## [0.2.3] - 2026-12-20
@@ -19,11 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   managers and cloud IAM tokens, `OTPFORGE_REMOTE_PASSWORD` / `PGPASSWORD`.
 - Auto-sync (`--auto-sync off|write|always`), offline-first with bounded timeouts; `--no-sync` / `OTPFORGE_NO_SYNC`.
 - Optimistic locking with jittered retries: concurrent devices never overwrite each other (tested with 8 devices).
+- `remote set --password` keeps the database password **in the encrypted vault** (this device only, never uploaded,
+  works on every platform); `--clear-password`; after a `sync` that needed a typed password you are offered to remember it.
+- `remote show` lists the four password sources in order and which are set.
+- `--host` accepts `host:port` and `[ipv6]:port`; obviously wrong values (URLs, spaces) are rejected with a reason.
+- Clearer errors: unresolvable host names, missing password, and a `--password-cmd` that is not a program.
 - `otpforge vault passwd` to change the passphrase, re-encrypting the remote copy and guiding other devices.
 - `otpforge import FILE|-` and `otpforge export --all` for migration and backups.
 - `scripts/test-postgres-tls.sh` (throw-away TLS cluster) and PostgreSQL integration tests; CI jobs for the
   PostgreSQL integration test and for the build without the `postgres` feature.
 - Documentation: `docs/USAGE.md`, `docs/SYNC.md`, expanded `SECURITY.md`, `CONTRIBUTING.md`, diagrams.
+
+### Fixed
+- `--password-cmd` is validated: it must name an installed program (a password typed there is rejected with an
+  explanation instead of failing later at connect time); `.cmd`/`.bat` programs work on Windows; Windows paths with
+  backslashes are no longer mangled when splitting the command line.
+- `--host host:port` was passed to DNS as one name (`host:port:port`).
 
 ### Changed
 - **Vault format version 2** adds per-account modification times and deletion markers (tombstones) so deletions

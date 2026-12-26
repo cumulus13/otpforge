@@ -231,13 +231,15 @@ fn remote_config_commands() {
         .contains("No sync remote configured"));
     assert_eq!(a.run(&["sync"]).status.code(), Some(2));
 
+    let tool = if cfg!(windows) { "cmd" } else { "sh" };
+    let password_cmd = format!("{tool} show otpforge");
     a.ok(&[
         "remote",
         "set",
         "--url",
         "postgres://otp@db.example.com:6432/vaults?sslmode=verify-ca",
         "--password-cmd",
-        "pass show otpforge",
+        &password_cmd,
         "--sslrootcert",
         "/etc/ca.pem",
     ]);
@@ -247,7 +249,7 @@ fn remote_config_commands() {
         "6432",
         "verify-ca",
         "/etc/ca.pem",
-        "command: pass show otpforge",
+        &format!("{tool} show otpforge"),
     ] {
         assert!(show.contains(needle), "missing {needle} in:\n{show}");
     }
@@ -420,4 +422,167 @@ fn passwd_without_remote_and_validation() {
     assert!(with_pass(&a, "another-good-passphrase", &["list"])
         .status
         .success());
+}
+
+fn with_stdin(d: &Device, input: &str, args: &[&str]) -> Output {
+    use std::io::Write;
+    let mut child = d
+        .cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn host_may_include_the_port() {
+    let w = World::new("hostport");
+    let a = w.device("a");
+    a.ok(&[
+        "remote",
+        "set",
+        "--host",
+        "222.222.222.5:5433",
+        "--user",
+        "otp_admin",
+        "--sslmode",
+        "disable",
+    ]);
+    let show = a.ok(&["remote", "show"]);
+    assert!(show.contains("222.222.222.5:5433\n"), "{show}");
+    assert!(!show.contains("5433:5433"), "{show}");
+    // IPv6 with brackets
+    a.ok(&["remote", "set", "--host", "[fd7a::1]:6432"]);
+    assert!(a.ok(&["remote", "show"]).contains("fd7a::1:6432"));
+    // a conflicting --port, a URL or junk are refused with a reason
+    for args in [
+        vec!["--host", "h:5433", "--port", "5434"],
+        vec!["--host", "postgres://u@h/db"],
+        vec!["--host", "h:abc"],
+        vec!["--host", "a b"],
+    ] {
+        let mut full = vec!["remote", "set", "--user", "u"];
+        full.extend(args.iter());
+        let o = a.run(&full);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn password_cmd_must_be_a_program_not_the_password() {
+    let w = World::new("pwcmd");
+    let a = w.device("a");
+    let o = a.run(&[
+        "remote",
+        "set",
+        "--host",
+        "db.example.com",
+        "--user",
+        "u",
+        "--password-cmd",
+        "Xxxnuxer13",
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = stderr(&o);
+    assert!(err.contains("PROGRAM that prints the password"), "{err}");
+    assert!(err.contains("remote set --password"), "{err}");
+    assert!(
+        !a.vault.with_file_name("vault.remote.json").exists(),
+        "nothing may be saved"
+    );
+
+    // an installed program is accepted, --force skips the check
+    let program = if cfg!(windows) { "cmd" } else { "sh" };
+    a.ok(&[
+        "remote",
+        "set",
+        "--host",
+        "db.example.com",
+        "--user",
+        "u",
+        "--password-cmd",
+        program,
+    ]);
+    a.ok(&[
+        "remote",
+        "set",
+        "--password-cmd",
+        "not-installed-yet --flag",
+        "--force",
+    ]);
+    assert!(a
+        .ok(&["remote", "show"])
+        .contains("not-installed-yet --flag"));
+}
+
+#[test]
+fn password_can_be_kept_in_the_encrypted_vault() {
+    const DB_PASSWORD: &str = "db-pass-123";
+    let w = World::new("pwvault");
+    let a = w.device("a");
+    a.ok(&["add", "pypi", SECRET]);
+    a.ok(&["remote", "set", "--host", "db.example.com", "--user", "u"]);
+
+    // refused while the vault is plaintext, and when there is no vault yet
+    let o = with_stdin(
+        &a,
+        &format!("{DB_PASSWORD}\n"),
+        &["remote", "set", "--password"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("vault encrypt"), "{}", stderr(&o));
+    let fresh = w.device("fresh");
+    fresh.ok(&["remote", "set", "--host", "db.example.com", "--user", "u"]);
+    let o = with_stdin(&fresh, "x\n", &["remote", "set", "--password"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("no vault on this device yet"),
+        "{}",
+        stderr(&o)
+    );
+
+    a.ok(&["vault", "encrypt"]);
+    let o = with_stdin(
+        &a,
+        &format!("{DB_PASSWORD}\n"),
+        &["remote", "set", "--password"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    // not in clear text in any file; the config only records that one is stored
+    let vault_text = std::fs::read_to_string(&a.vault).unwrap();
+    assert!(!vault_text.contains(DB_PASSWORD));
+    let config = std::fs::read_to_string(a.ok(&["remote", "path"]).trim()).unwrap();
+    assert!(!config.contains(DB_PASSWORD) && config.contains("password_in_vault"));
+    let show = a.ok(&["remote", "show"]);
+    assert!(show.contains("password stored"), "{show}");
+
+    // ordinary commands keep working and the account list is intact
+    assert_eq!(a.names(), ["pypi"]);
+    // the password survives a passphrase change
+    let o = a
+        .cmd()
+        .env("OTPFORGE_NEW_PASSPHRASE", "another-good-passphrase")
+        .args(["vault", "passwd", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    // forgetting it
+    let o = with_pass(
+        &a,
+        "another-good-passphrase",
+        &["remote", "set", "--clear-password"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(a.ok(&["remote", "show"]).contains("nothing stored"));
 }

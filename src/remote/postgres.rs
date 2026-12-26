@@ -102,10 +102,20 @@ fn connect(cfg: &PgConfig, password: Option<&str>) -> Result<Client> {
             .connect(MakeRustlsConnect::new(tls_config(cfg)?))
     };
     result.map_err(|e| {
-        let mut msg = format!("cannot connect to {}:{}: {}", cfg.host, cfg.port, chain(&e));
-        if password.is_none() && e.as_db_error().is_none() {
+        let detail = chain(&e);
+        let mut msg = format!("cannot connect to {}:{}: {detail}", cfg.host, cfg.port);
+        let lower = detail.to_lowercase();
+        if ["no such host", "lookup address", "name or service not known", "nodename nor servname", "temporary failure in name resolution"]
+            .iter()
+            .any(|m| lower.contains(m))
+        {
+            msg.push_str(&format!(
+                " -- the host name '{}' cannot be resolved: check the spelling and your DNS/VPN; --host takes only a name or IP (the port goes in --port or as host:port)",
+                cfg.host
+            ));
+        } else if password.is_none() && e.as_db_error().is_none() {
             msg.push_str(
-                " (no password was supplied: set OTPFORGE_REMOTE_PASSWORD or password_cmd if the server needs one)",
+                " (no password was supplied: set OTPFORGE_REMOTE_PASSWORD, store it with `otpforge remote set --password`, or configure --password-cmd, if the server needs one)",
             );
         }
         Error::Remote(msg)

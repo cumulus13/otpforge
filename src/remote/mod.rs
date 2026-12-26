@@ -196,6 +196,13 @@ pub struct PgConfig {
     /// Connection timeout in seconds.
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
+    /// The password is stored in the encrypted vault (`otpforge remote set --password`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub password_in_vault: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Directory/file backend settings (NAS, Syncthing, Dropbox, USB stick, tests).
@@ -273,6 +280,16 @@ pub fn split_table(table: &str) -> Result<(Option<&str>, &str)> {
 }
 
 impl PgConfig {
+    /// Verifies that the configured `password_cmd` program exists on this computer.
+    pub fn check_password_cmd(&self) -> Result<()> {
+        match &self.password_cmd {
+            Some(cmd) if resolve_program(&cmd[0]).is_none() => {
+                Err(Error::Remote(not_found_message(&cmd[0])))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Checks all fields for sanity.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(Error::Remote(m.to_owned()));
@@ -363,55 +380,264 @@ impl RemoteConfig {
     }
 }
 
+/// Where a database password came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordSource {
+    /// An environment variable (`OTPFORGE_REMOTE_PASSWORD` or `PGPASSWORD`).
+    Environment(&'static str),
+    /// The configured `password_cmd`.
+    Command,
+    /// Stored in the encrypted vault (`otpforge remote set --password`).
+    Vault,
+    /// Typed at a prompt.
+    Prompt,
+}
+
+const PASSWORD_CMD_HINT: &str = "--password-cmd must be a PROGRAM that prints the password (for example \
+    `pass show otpforge-db` or `op read op://Private/otpforge-db/password`), not the password itself. \
+    To keep the password in the encrypted vault use `otpforge remote set --password`; \
+    or set the OTPFORGE_REMOTE_PASSWORD environment variable";
+
 /// Finds the password/token for the PostgreSQL backend.
 ///
-/// Order: `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD`, `password_cmd`, then `prompt`
-/// (if given). `None` means "connect without a password" (e.g. client-certificate auth).
+/// Order: `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD`, the configured `password_cmd`, the password
+/// `stored` in the encrypted vault, then `prompt` (if given). `None` means "connect without a
+/// password" (e.g. client-certificate authentication).
 pub fn resolve_password(
     cfg: &PgConfig,
+    stored: Option<&Zeroizing<String>>,
     prompt: Option<&dyn Fn() -> Result<Zeroizing<String>>>,
-) -> Result<Option<Zeroizing<String>>> {
+) -> Result<Option<(Zeroizing<String>, PasswordSource)>> {
     for var in ["OTPFORGE_REMOTE_PASSWORD", "PGPASSWORD"] {
         if let Ok(v) = std::env::var(var) {
             if !v.is_empty() {
-                return Ok(Some(Zeroizing::new(v)));
+                return Ok(Some((Zeroizing::new(v), PasswordSource::Environment(var))));
             }
         }
     }
     if let Some(cmd) = &cfg.password_cmd {
-        let output = Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|e| Error::Remote(format!("cannot run password_cmd '{}': {e}", cmd[0])))?;
-        let stdout = Zeroizing::new(output.stdout);
-        if !output.status.success() {
-            return Err(Error::Remote(format!(
-                "password_cmd '{}' failed with {}",
-                cmd[0], output.status
-            )));
-        }
-        let text = String::from_utf8(stdout.to_vec())
-            .map_err(|_| Error::Remote("password_cmd printed invalid UTF-8".into()))?;
-        let text = Zeroizing::new(text);
-        let trimmed = text.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            return Err(Error::Remote("password_cmd printed nothing".into()));
-        }
-        return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        return run_password_cmd(cmd).map(|p| Some((p, PasswordSource::Command)));
+    }
+    if let Some(p) = stored {
+        return Ok(Some((p.clone(), PasswordSource::Vault)));
     }
     match prompt {
-        Some(ask) => ask().map(Some),
+        Some(ask) => ask().map(|p| Some((p, PasswordSource::Prompt))),
         None => Ok(None),
     }
 }
 
-/// Splits a command line into argv (shell-style quoting, no expansion).
+fn not_found_message(program: &str) -> String {
+    format!("password_cmd program '{program}' was not found on this computer. {PASSWORD_CMD_HINT}")
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Finds an executable by name the way a shell would (`PATH`, and `PATHEXT` on Windows).
+pub fn resolve_program(name: &str) -> Option<PathBuf> {
+    let extensions: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let probe = |base: PathBuf| -> Option<PathBuf> {
+        if is_executable(&base) {
+            return Some(base);
+        }
+        extensions.iter().find_map(|ext| {
+            let mut with_ext = base.clone().into_os_string();
+            with_ext.push(ext);
+            let candidate = PathBuf::from(with_ext);
+            candidate.is_file().then_some(candidate)
+        })
+    };
+    let path = Path::new(name);
+    if path.is_absolute() || name.contains('/') || (cfg!(windows) && name.contains('\\')) {
+        return probe(path.to_path_buf());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| probe(dir.join(name)))
+}
+
+fn build_command(program: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        let is_script = program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        if is_script {
+            // .cmd/.bat files (e.g. gcloud.cmd) cannot be spawned directly.
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(program).args(args);
+            return c;
+        }
+    }
+    let mut c = Command::new(program);
+    c.args(args);
+    c
+}
+
+fn run_password_cmd(cmd: &[String]) -> Result<Zeroizing<String>> {
+    let program =
+        resolve_program(&cmd[0]).ok_or_else(|| Error::Remote(not_found_message(&cmd[0])))?;
+    let output = build_command(&program, &cmd[1..])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| {
+            Error::Remote(format!(
+                "cannot run password_cmd '{}': {e}. {PASSWORD_CMD_HINT}",
+                cmd[0]
+            ))
+        })?;
+    let stdout = Zeroizing::new(output.stdout);
+    if !output.status.success() {
+        return Err(Error::Remote(format!(
+            "password_cmd '{}' failed with {}; run it by hand to see why",
+            cmd[0], output.status
+        )));
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(stdout.to_vec())
+            .map_err(|_| Error::Remote("password_cmd printed invalid UTF-8".into()))?,
+    );
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(Error::Remote(format!(
+            "password_cmd '{}' printed nothing. {PASSWORD_CMD_HINT}",
+            cmd[0]
+        )));
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+/// Splits a command line into argv using the rules of the current platform
+/// (POSIX shell quoting, or Windows rules where backslashes in paths stay literal).
 pub fn split_command(line: &str) -> Result<Vec<String>> {
-    shlex::split(line)
-        .filter(|v| !v.is_empty())
+    split_command_for(line, cfg!(windows))
+}
+
+/// Like [`split_command`] for an explicit platform (exposed for tests).
+pub fn split_command_for(line: &str, windows: bool) -> Result<Vec<String>> {
+    let parts = if windows {
+        split_windows(line)
+    } else {
+        shlex::split(line)
+    };
+    parts
+        .filter(|v| !v.is_empty() && !v[0].is_empty())
         .ok_or_else(|| Error::Remote(format!("cannot parse command line: {line}")))
+}
+
+/// Windows command-line rules: whitespace separates, double quotes group, a backslash is
+/// literal unless it precedes a double quote.
+fn split_windows(line: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut in_quotes, mut started) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i] == '\\' {
+                    n += 1;
+                    i += 1;
+                }
+                started = true;
+                if i < chars.len() && chars[i] == '"' {
+                    cur.extend(std::iter::repeat_n('\\', n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', n));
+                }
+                continue;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+        i += 1;
+    }
+    if in_quotes {
+        return None;
+    }
+    if started {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// Splits what users type for `--host`: `host`, `host:port`, `[v6]`, `[v6]:port`, bare IPv6.
+pub fn split_host_port(input: &str) -> Result<(String, Option<u16>)> {
+    let s = input.trim();
+    let bad = |m: &str| Err(Error::Remote(format!("invalid --host '{input}': {m}")));
+    if s.is_empty() {
+        return bad("it is empty");
+    }
+    if s.contains("://") {
+        return bad("give only a host name or IP address here; use --url for a postgres:// URL");
+    }
+    if s.contains('/') || s.contains('@') || s.chars().any(char::is_whitespace) {
+        return bad("only a host name or IP address (optionally :port) is allowed; set the user with --user");
+    }
+    let port_of = |p: &str| -> Result<u16> {
+        p.parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| Error::Remote(format!("invalid port '{p}' in --host '{input}'")))
+    };
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return bad("missing ']' after the IPv6 address");
+        };
+        let port = match after.strip_prefix(':') {
+            Some(p) => Some(port_of(p)?),
+            None if after.is_empty() => None,
+            None => return bad("unexpected text after ']'"),
+        };
+        return Ok((host.to_owned(), port));
+    }
+    match s.matches(':').count() {
+        0 => Ok((s.to_owned(), None)),
+        1 => {
+            let (host, port) = s.split_once(':').expect("one colon");
+            if host.is_empty() {
+                return bad("the host name is missing before ':'");
+            }
+            Ok((host.to_owned(), Some(port_of(port)?)))
+        }
+        _ => Ok((s.to_owned(), None)), // bare IPv6 address
+    }
 }
 
 /// Fields extracted from a `postgres://` URL (never a password).
@@ -545,6 +771,8 @@ pub struct RemoteChanges {
     pub password_cmd: Option<String>,
     /// Connection timeout.
     pub connect_timeout_secs: Option<u64>,
+    /// Whether the password lives in the encrypted vault.
+    pub password_in_vault: Option<bool>,
     /// Shared file (file backend).
     pub path: Option<PathBuf>,
     /// Auto-sync mode.
@@ -582,6 +810,7 @@ pub fn apply_changes(
         || changes.table.is_some()
         || changes.vault_id.is_some()
         || changes.password_cmd.is_some()
+        || changes.password_in_vault.is_some()
         || changes.connect_timeout_secs.is_some();
     let target = match changes.backend.as_deref() {
         Some("postgres" | "postgresql" | "pg") => "postgres",
@@ -637,6 +866,7 @@ pub fn apply_changes(
                 vault_id: default_vault_id(),
                 password_cmd: None,
                 connect_timeout_secs: default_connect_timeout(),
+                password_in_vault: false,
             },
         };
         // URL values first, explicit flags override them.
@@ -668,7 +898,17 @@ pub fn apply_changes(
             pg.connect_timeout_secs = v;
         }
         if let Some(v) = changes.host {
-            pg.host = v;
+            let (host, port) = split_host_port(&v)?;
+            pg.host = host;
+            if let Some(port) = port {
+                if changes.port.is_some_and(|p| p != port) {
+                    return Err(Error::Remote(format!(
+                        "--host '{v}' contains port {port} but --port is {}",
+                        changes.port.unwrap_or_default()
+                    )));
+                }
+                pg.port = port;
+            }
         }
         if let Some(v) = changes.port {
             pg.port = v;
@@ -706,6 +946,9 @@ pub fn apply_changes(
         }
         if let Some(v) = changes.connect_timeout_secs {
             pg.connect_timeout_secs = v;
+        }
+        if let Some(v) = changes.password_in_vault {
+            pg.password_in_vault = v;
         }
         BackendConfig::Postgres(pg)
     };
@@ -768,6 +1011,7 @@ mod tests {
             vault_id: DEFAULT_VAULT_ID.into(),
             password_cmd: None,
             connect_timeout_secs: 8,
+            password_in_vault: false,
         }
     }
 
@@ -851,6 +1095,155 @@ mod tests {
     }
 
     #[test]
+    fn password_resolution_order() {
+        // Tests run in one process: serialise the ones touching the environment.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("OTPFORGE_REMOTE_PASSWORD");
+        std::env::remove_var("PGPASSWORD");
+        let stored = Zeroizing::new("from-vault".to_owned());
+        let prompt = || Ok(Zeroizing::new("from-prompt".to_owned()));
+        let mut p = pg();
+
+        let (pw, src) = resolve_password(&p, Some(&stored), Some(&prompt))
+            .unwrap()
+            .unwrap();
+        assert_eq!((pw.as_str(), src), ("from-vault", PasswordSource::Vault));
+        let (pw, src) = resolve_password(&p, None, Some(&prompt)).unwrap().unwrap();
+        assert_eq!((pw.as_str(), src), ("from-prompt", PasswordSource::Prompt));
+        assert!(resolve_password(&p, None, None).unwrap().is_none());
+
+        std::env::set_var("PGPASSWORD", "from-pg-env");
+        let (pw, src) = resolve_password(&p, Some(&stored), Some(&prompt))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pw.as_str(), src),
+            ("from-pg-env", PasswordSource::Environment("PGPASSWORD"))
+        );
+        std::env::set_var("OTPFORGE_REMOTE_PASSWORD", "from-env");
+        let (pw, src) = resolve_password(&p, Some(&stored), None).unwrap().unwrap();
+        assert_eq!(
+            (pw.as_str(), src),
+            (
+                "from-env",
+                PasswordSource::Environment("OTPFORGE_REMOTE_PASSWORD")
+            )
+        );
+        std::env::remove_var("OTPFORGE_REMOTE_PASSWORD");
+        std::env::remove_var("PGPASSWORD");
+
+        // a configured command beats the stored password; a missing program explains itself
+        p.password_cmd = Some(vec!["definitely-not-installed-xyz".into()]);
+        let err = resolve_password(&p, Some(&stored), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not found") && err.contains("PROGRAM that prints the password"),
+            "{err}"
+        );
+        assert!(p.check_password_cmd().is_err());
+    }
+
+    #[test]
+    fn host_and_port_are_split() {
+        assert_eq!(
+            split_host_port("db.example.com").unwrap(),
+            ("db.example.com".into(), None)
+        );
+        assert_eq!(
+            split_host_port(" 222.222.222.5:5433 ").unwrap(),
+            ("222.222.222.5".into(), Some(5433))
+        );
+        assert_eq!(
+            split_host_port("[fd7a::1]:5433").unwrap(),
+            ("fd7a::1".into(), Some(5433))
+        );
+        assert_eq!(
+            split_host_port("[fd7a::1]").unwrap(),
+            ("fd7a::1".into(), None)
+        );
+        assert_eq!(
+            split_host_port("fd7a:115c::1").unwrap(),
+            ("fd7a:115c::1".into(), None)
+        );
+        for bad in [
+            "",
+            "host:",
+            ":5432",
+            "host:abc",
+            "host:0",
+            "host:99999",
+            "postgres://h",
+            "u@h",
+            "h/db",
+            "a b",
+            "[::1",
+        ] {
+            assert!(split_host_port(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_with_port_updates_the_config() {
+        let cfg = apply_changes(
+            None,
+            RemoteChanges {
+                host: Some("222.222.222.5:5433".into()),
+                user: Some("otp_admin".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let BackendConfig::Postgres(pg) = &cfg.backend else {
+            panic!()
+        };
+        assert_eq!((pg.host.as_str(), pg.port), ("222.222.222.5", 5433));
+        let conflict = apply_changes(
+            None,
+            RemoteChanges {
+                host: Some("h:5433".into()),
+                port: Some(5434),
+                user: Some("u".into()),
+                ..Default::default()
+            },
+        );
+        assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn windows_command_lines_keep_backslashes() {
+        let w = |s| split_command_for(s, true).unwrap();
+        assert_eq!(
+            w(r#"C:\Tools\getpass.exe --name db"#),
+            [r"C:\Tools\getpass.exe", "--name", "db"]
+        );
+        assert_eq!(
+            w(r#""C:\Program Files\op\op.exe" read "op://Private/otp db/password""#),
+            [
+                r"C:\Program Files\op\op.exe",
+                "read",
+                "op://Private/otp db/password"
+            ]
+        );
+        assert_eq!(
+            w(r#"powershell -Command "Get-Content \"C:\a b\x.txt\"""#),
+            ["powershell", "-Command", r#"Get-Content "C:\a b\x.txt""#]
+        );
+        assert!(split_command_for(r#"a "unterminated"#, true).is_err());
+        // POSIX rules treat backslashes as escapes
+        assert_eq!(split_command_for(r"a\ b c", false).unwrap(), ["a b", "c"]);
+    }
+
+    #[test]
+    fn programs_are_resolved_like_a_shell_does() {
+        let program = if cfg!(windows) { "cmd" } else { "sh" };
+        assert!(resolve_program(program).is_some());
+        assert!(resolve_program("definitely-not-installed-xyz").is_none());
+        assert!(resolve_program("/definitely/not/here").is_none());
+    }
+
+    #[test]
     fn command_splitting() {
         assert_eq!(
             split_command("pass show 'otp forge'").unwrap(),
@@ -867,10 +1260,11 @@ mod tests {
         p.password_cmd = Some(vec!["sh".into(), "-c".into(), "printf 's3cret\\n'".into()]);
         std::env::remove_var("OTPFORGE_REMOTE_PASSWORD");
         std::env::remove_var("PGPASSWORD");
-        let pw = resolve_password(&p, None).unwrap().unwrap();
+        let (pw, source) = resolve_password(&p, None, None).unwrap().unwrap();
         assert_eq!(pw.as_str(), "s3cret");
+        assert_eq!(source, PasswordSource::Command);
         p.password_cmd = Some(vec!["sh".into(), "-c".into(), "exit 1".into()]);
-        assert!(resolve_password(&p, None).is_err());
+        assert!(resolve_password(&p, None, None).is_err());
     }
 
     #[test]

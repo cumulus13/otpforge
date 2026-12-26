@@ -55,6 +55,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)] // parsed once per process
 enum Command {
     /// Save an account (Base32 secret or otpauth:// URI from the QR code)
     Add(AddArgs),

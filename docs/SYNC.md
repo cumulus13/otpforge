@@ -84,38 +84,55 @@ PostgreSQL: no update is lost.)
 | Can they tamper with the data? | Any modification fails authentication and is rejected. They can delete the row or roll it back to an older valid copy (a denial-of-service); your local copies are unaffected and merging never removes an account you still have. |
 | What if someone steals the DB password? | They get the ciphertext, not the secrets: offline guessing of the passphrase is slowed by Argon2id (64 MiB, 3 passes). Use a strong passphrase, rotate the DB credential, and run `otpforge vault passwd`. |
 | Is a plaintext vault synced? | **Never.** `sync` refuses until the vault is encrypted (`otpforge vault encrypt`), and a plaintext remote blob is refused too. |
-| Where are credentials stored? | Not in the config file. The password/token comes from `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD`, a `password_cmd` (password manager, cloud CLI) or a prompt. `remote set --url` rejects URLs that contain a password. |
+| Where are credentials stored? | Never in the config file. The password/token comes from `OTPFORGE_REMOTE_PASSWORD`/`PGPASSWORD`, a `password_cmd` (password manager, cloud CLI), the **encrypted vault of this device** (`remote set --password`, never uploaded) or a prompt. `remote set --url` rejects URLs that contain a password. |
 | What does TLS add? | Server authentication (`verify-full`/`verify-ca`) and protection of the database credentials in transit, plus optional client-certificate authentication. |
 
 Things to keep in mind: the passphrase protects *every* device, so choose a long one and keep it out of the
 database host; a compromised device that has the unlocked vault can read its own codes (as with any
 authenticator); and `updated_by` contains the host name of the last writer.
 
+## Three different secrets: do not mix them up
+
+| Name | What it is | Where it is used | Same on every device? |
+|------|-----------|------------------|-----------------------|
+| **Vault passphrase** | Decrypts your vault file (`otpforge vault encrypt`). You type it whenever a command needs the vault. | Local file **and** the synced copy | **Yes** (that is how devices read the same data) |
+| **Database password** (or token) | Logs `otpforge` in to PostgreSQL. | Network connection only | No: each device may use its own role/password/certificate |
+| **2FA secrets** | The accounts you protect (PyPI, GitHub, ...). | Inside the vault | They are the data being synced |
+
+Changing the vault passphrase: see [Changing the vault passphrase](#changing-the-vault-passphrase-on-several-devices).
+Providing the database password: see [Database password](#database-password-how-to-provide-it).
+
 ## Quick start
 
-**1. First device** — encrypt the vault, point it at the database, create the table, sync:
+**1. First device** — encrypt the vault, point it at the database, store the database password, create the table, sync:
 
 ```sh
-otpforge vault encrypt                         # choose a long passphrase (you need it on every device)
+otpforge vault encrypt                         # choose a long passphrase; you need it on every device
 
-otpforge remote set --host db.example.com --user otp --db otpforge \
-    --sslmode verify-full --password-cmd "pass show otpforge-db"
+otpforge remote set --host db.example.com --port 5432 --user otp --db otpforge --sslmode verify-full --password
+#   Database password or token (input hidden): ********
+#   Password stored in the encrypted vault (this device only; it is never synced).
+
 otpforge remote test                           # connectivity, TLS, server version
 otpforge remote init                           # creates the table (needs CREATE; or see --print-sql)
 otpforge sync
 ```
 
-**2. Every other device** — no vault needed, just the same remote and passphrase:
+**2. Every other device** — no vault needed; same remote, same vault passphrase:
 
 ```sh
-otpforge remote set --host db.example.com --user otp --db otpforge \
-    --sslmode verify-full --password-cmd "pass show otpforge-db"
-otpforge sync                                  # asks for the vault passphrase and pulls everything
+otpforge remote set --host db.example.com --port 5432 --user otp --db otpforge --sslmode verify-full
+otpforge sync
+#   Vault passphrase (the one your other devices use): ********
+#   Database password or token for otp@db.example.com: ********
+#   Synced with postgres://otp@db.example.com:5432/otpforge ...
+#     this device: 3 added (github, pypi, bank)
+#   Remember this password in the encrypted vault, so automatic sync works without typing it? [y/N] y
 otpforge pypi                                  # works immediately
 ```
 
-From now on changes are pushed automatically after `add`, `remove`, `import`, `generate --save`
-and passphrase changes (see [auto-sync](#auto-sync-modes)); run `otpforge sync` to pull what others added.
+From now on changes are pushed automatically after `add`, `remove`, `import`, `generate --save` and passphrase
+changes (see [auto-sync](#auto-sync-modes)); run `otpforge sync` to pull what other devices added.
 
 ```sh
 otpforge sync --status      # is the remote ahead of me?
@@ -165,13 +182,16 @@ All of these are options of `otpforge remote set`; only the ones you pass change
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--url postgres://user@host:port/db?sslmode=…&sslrootcert=…` | – | Fill several fields at once. Passwords in URLs are rejected. |
-| `--host`, `--port`, `--db`, `--user` | –, 5432, `otpforge`, – | Server and role. `--host` may be a name, IPv4/IPv6 address or Tailscale MagicDNS name. |
+| `--host`, `--port`, `--db`, `--user` | –, 5432, `otpforge`, – | Server and role. `--host` may be a name, IPv4/IPv6 address or Tailscale MagicDNS name, optionally with the port: `db.example.com`, `10.0.0.5:5433`, `[fd7a::1]:5433`. A URL (`postgres://…`) belongs in `--url`. |
 | `--sslmode` | `verify-full` | `disable`, `require`, `verify-ca`, `verify-full` ([details](#tls-modes)). |
 | `--sslrootcert FILE` | bundled web roots | PEM file with the CA(s) to trust. `""` goes back to the bundled roots. |
 | `--sslcert FILE`, `--sslkey FILE` | – | Client certificate and key for mutual TLS (set both). |
 | `--table` | `otpforge_vaults` | Table, optionally `schema.table`. |
 | `--vault-id` | `default` | Row id of this vault. |
-| `--password-cmd "CMD ARGS"` | – | Command (no shell) that prints the password or token. `""` clears it. |
+| `--password` | – | Ask for the database password (hidden; piped input also works) and keep it **in the encrypted vault**, this device only. |
+| `--clear-password` | – | Forget the stored password. |
+| `--password-cmd "PROGRAM ARGS"` | – | A **program** that prints the password or token (no shell). `""` clears it. [Details](#database-password-how-to-provide-it). |
+| `--force` | – | Save even if a check fails (e.g. the `--password-cmd` program is not installed yet). |
 | `--connect-timeout SECS` | 8 | TCP/TLS connect timeout. |
 | `--auto-sync off\|write\|always` | `write` | [When to sync on its own](#auto-sync-modes). |
 | `--sync-timeout SECS` | 20 | Hard limit for one sync run. |
@@ -179,28 +199,113 @@ All of these are options of `otpforge remote set`; only the ones you pass change
 Settings are stored in `<vault>.remote.json` next to the vault (`otpforge remote path`) with mode `0600`.
 It contains no password. Inspect it with `otpforge remote show`.
 
-### Where the password comes from
+### Database password: how to provide it
 
-In this order:
+`otpforge` never writes the database password to its config file. It looks for it in this order and uses the
+first one it finds:
 
-1. `OTPFORGE_REMOTE_PASSWORD`
-2. `PGPASSWORD`
-3. `password_cmd` — runs the command (arguments are split shell-style but **no shell is involved**) and uses
-   what it prints, minus the trailing newline. It runs on every sync, which suits short-lived tokens.
-4. A hidden prompt, only when you run `sync`, `remote test` or `remote init` in a terminal. Automatic sync
-   never prompts.
-5. Nothing: fine for client-certificate authentication.
+| # | Method | Works on | Best for |
+|---|--------|----------|----------|
+| 1 | **Environment variable** `OTPFORGE_REMOTE_PASSWORD` (or `PGPASSWORD`) | every platform | CI, containers, quick tests |
+| 2 | **Password command** `--password-cmd` | every platform, **if a program that prints the password exists** | password managers, cloud IAM tokens |
+| 3 | **Stored in the encrypted vault** `remote set --password` | **every platform, nothing to install** | everyday use on laptops and phones |
+| 4 | **Prompt** (hidden) | when you run `sync`, `remote test`, `remote init` in a terminal | the first sync on a new device |
+| – | nothing | – | client-certificate authentication |
 
-Examples for `--password-cmd`:
+Automatic sync never prompts, so for hands-off sync use method 1, 2 or 3. **If you are unsure, use method 3.**
+`otpforge remote show` lists all four and which are set.
+
+> **Heads-up:** an environment variable wins over everything else. If `remote show` says
+> `OTPFORGE_REMOTE_PASSWORD is set`, that value is used no matter what else you configured. Unset it to use the
+> others (`Remove-Item Env:OTPFORGE_REMOTE_PASSWORD` in PowerShell, `unset OTPFORGE_REMOTE_PASSWORD` in bash).
+
+#### Method 3: store it in the encrypted vault (recommended)
 
 ```sh
-"pass show otpforge-db"                                   # pass(1)
-"op read op://Private/otpforge-db/password"               # 1Password CLI
-"bw get password otpforge-db"                             # Bitwarden CLI
-"security find-generic-password -w -s otpforge-db"        # macOS Keychain
-"secret-tool lookup service otpforge-db"                  # libsecret (GNOME/KDE)
-"aws rds generate-db-auth-token --hostname DB --port 5432 --username otp --region eu-west-1"   # RDS IAM token
+otpforge vault encrypt                         # once; the password can only be stored in an encrypted vault
+otpforge remote set --password                 # asks for the password, input hidden
 ```
+
+```
+Database password or token (input hidden):
+Password stored in the encrypted vault (this device only; it is never synced).
+```
+
+- It lives inside the same Argon2id + ChaCha20-Poly1305 protected data as your 2FA secrets, so it is exactly as
+  safe as your vault passphrase. It is **never uploaded** by sync and never appears in the config file.
+- Each device stores its own; use a different database role or password per device if you like.
+- Scripted: `echo "$PASSWORD" | otpforge remote set --password` (reads one line from stdin).
+- Change it: run `otpforge remote set --password` again. Remove it: `otpforge remote set --clear-password`.
+- On a brand-new device there is no vault yet: run `remote set …` *without* `--password`, then `otpforge sync`; it
+  asks for the passphrase and the password and then offers to remember the password.
+- `vault decrypt` removes a stored password (a plaintext vault never holds credentials); `vault passwd` keeps it.
+
+#### Method 2: `--password-cmd` (a program that prints the password)
+
+> **`--password-cmd` takes a *program*, not the password.** `--password-cmd "MyS3cret"` is wrong: there is no
+> program called `MyS3cret`. `otpforge remote set` checks that the program exists and refuses otherwise.
+> To give the password directly use method 3 (`--password`) or method 1 (environment variable).
+
+The command must print the password (nothing else) on standard output and exit with status 0. It is run
+**without a shell** (so no pipes or `$VARIABLES`), on every sync, which suits short-lived tokens. Try it in your
+terminal first: whatever it prints is the password.
+
+The examples are illustrations of *other* tools; use one only if you have it. `pass` is the Unix password manager
+from passwordstore.org and does not exist on Windows or in a stock Termux.
+
+| Tool | Platform | `--password-cmd` |
+|------|----------|------------------|
+| pass | Linux, macOS, Termux (`pkg install pass`) | `"pass show otpforge-db"` |
+| macOS Keychain | macOS | `"security find-generic-password -w -s otpforge-db"` (create with `security add-generic-password -a "$USER" -s otpforge-db -w`) |
+| libsecret | Linux desktop | `"secret-tool lookup service otpforge-db"` |
+| 1Password CLI | all | `"op read op://Private/otpforge-db/password"` |
+| Bitwarden CLI | all | `"bw get password otpforge-db"` |
+| PowerShell SecretManagement | Windows, macOS, Linux | `"powershell -NoProfile -Command Get-Secret -Name otpforge-db -AsPlainText"` |
+| AWS RDS IAM token | all | `"aws rds generate-db-auth-token --hostname DB --port 5432 --username otp --region eu-west-1"` |
+| Google Cloud SQL IAM token | all | `"gcloud sql generate-login-token"` |
+| Your own script | all | `"/home/me/bin/otp-dbpass"` or `"C:\Users\me\bin\otp-dbpass.cmd"` |
+
+Windows notes: backslashes in paths are kept literally, and `.cmd`/`.bat` programs such as `gcloud.cmd` are
+started through `cmd /C` automatically. Quoting of paths with spaces differs between cmd.exe, Windows PowerShell 5.1
+and PowerShell 7, so the easiest way is a program path without spaces (for example a small wrapper script in
+`C:\Users\you\bin`). Check the result with `otpforge remote show` and `otpforge remote test`.
+
+Common mistakes and the message you get:
+
+| You typed | Problem | Fix |
+|-----------|---------|-----|
+| `--password-cmd "MyS3cret"` | the password instead of a program | `--password` (method 3) |
+| `--password-cmd "pass show x"` on a machine without `pass` | `password_cmd program 'pass' was not found on this computer` | install it, or use method 3 |
+| a command that prints extra lines (banners, warnings on stdout) | the whole output becomes the password | make it print only the password |
+| a command that needs a terminal/PIN | automatic sync has no terminal | use a non-interactive source |
+
+#### Method 1: environment variable
+
+```sh
+# Linux / macOS / Termux (bash, zsh); add to ~/.bashrc or ~/.zshrc for every session
+export OTPFORGE_REMOTE_PASSWORD='the-password'
+```
+
+```powershell
+# Windows PowerShell: this session only
+$env:OTPFORGE_REMOTE_PASSWORD = 'the-password'
+# for your Windows account permanently (applies to new terminals)
+[Environment]::SetEnvironmentVariable('OTPFORGE_REMOTE_PASSWORD', 'the-password', 'User')
+```
+
+```bat
+:: Windows cmd.exe
+set OTPFORGE_REMOTE_PASSWORD=the-password
+setx OTPFORGE_REMOTE_PASSWORD "the-password"
+```
+
+An environment variable is readable by other processes of the same user and a permanent one sits in plain text
+in your profile or the registry. Prefer method 3 for personal devices; use this one in CI and containers.
+
+#### Method 4: prompt
+
+`otpforge sync`, `otpforge remote test` and `otpforge remote init` ask for the password when none of the above is
+configured and a terminal is attached. After a successful `sync` you are offered to store it (method 3).
 
 ### Server side: TLS and access rules
 
@@ -283,8 +388,7 @@ A good setup for testing before you move to a cloud provider: the database is re
 3. **Configure every device** (public CA, so no `--sslrootcert` is needed):
 
    ```sh
-   otpforge remote set --host db.your-tailnet.ts.net --user otp --db otpforge --sslmode verify-full \
-       --password-cmd "pass show otpforge-db"
+   otpforge remote set --host db.your-tailnet.ts.net --user otp --db otpforge --sslmode verify-full --password
    otpforge remote test
    ```
 
@@ -374,16 +478,7 @@ flowchart TB
 
 **Add a device.** `otpforge remote set …` then `otpforge sync` (it asks for the vault passphrase). That is all.
 
-**Change the passphrase.**
-
-```sh
-otpforge vault passwd        # on one device: merges, then re-encrypts local file and remote with the new passphrase
-otpforge vault passwd        # on each other device: enter the *same new* passphrase
-```
-
-Other devices see `cannot be decrypted with this vault's passphrase … run vault passwd` until they have done this.
-Their unsynced local changes are preserved. For scripts: `OTPFORGE_PASSPHRASE` (current) and
-`OTPFORGE_NEW_PASSPHRASE` (new).
+**Change the vault passphrase.** See [the full walkthrough](#changing-the-vault-passphrase-on-several-devices) below.
 
 **Lock out a lost device.** Rotate the passphrase *and* the database credential (change the role's password or
 revoke its certificate). A device that already holds a decrypted copy keeps those old secrets, so also re-enrol
@@ -407,11 +502,82 @@ otpforge sync --status
 
 **Limits.** The stored vault may be at most 4 MiB (thousands of accounts). One vault per row.
 
+## Changing the vault passphrase on several devices
+
+The passphrase is the same on every device, so changing it means changing it everywhere. Example with three
+devices: a laptop **A**, a phone **B** (Termux) and a server **C**, all synced.
+
+**Step 1 — on one device (say A):**
+
+```sh
+otpforge vault passwd
+```
+
+```
+Vault passphrase:            <the current passphrase, to open the vault>
+New vault passphrase:        <the new one, at least 8 characters>
+Repeat new passphrase:
+re-encrypted postgres://otp@db.example.com:5432/otpforge (table otpforge_vaults, id default, sslmode verify-full) and this device (remote version 7)
+Passphrase changed: /home/me/.config/otpforge/vault.json
+```
+
+What happened: A merged the remote copy with its own, then re-encrypted **both the local file and the remote copy**
+with the new passphrase. The stored database password (if any) was kept. If the remote cannot be reached, nothing
+at all is changed and you can simply try again.
+
+**Step 2 — on every other device (B, then C), run the same command and enter the same new passphrase:**
+
+```sh
+otpforge vault passwd
+```
+
+```
+Vault passphrase:            <this device's OLD passphrase: it opens the local file>
+New vault passphrase:        <the SAME new passphrase you chose on A>
+Repeat new passphrase:
+re-encrypted postgres://otp@db.example.com:5432/otpforge ... and this device (remote version 8)
+Passphrase changed: ...
+```
+
+Accounts you added on B before this step and had not synced yet are merged in, not lost. Until a device has
+done step 2 its codes keep working (its local vault still opens with the old passphrase), but syncing says:
+
+```
+the remote vault cannot be decrypted with this vault's passphrase (another device uses a different one, or the
+data is corrupted); if you changed the passphrase elsewhere, run `otpforge vault passwd` and enter the new one
+(if you no longer know the old one, delete this device's vault, see `otpforge vault path`, and run `otpforge sync`
+to join again)
+```
+
+and automatic sync after a change prints `saved locally, but syncing failed: …`. That is expected, nothing is lost.
+
+**Step 3 — check:** `otpforge sync --status` on each device.
+
+**You do not remember the old passphrase on B?** Join again as a new device. You only lose changes made on B that
+were never synced.
+
+```sh
+otpforge vault path                  # shows the vault file; delete it, and vault.sync.json next to it
+otpforge sync                        # asks for the NEW passphrase (and the database password), pulls everything
+```
+
+**Scripts:** `OTPFORGE_PASSPHRASE` (current) and `OTPFORGE_NEW_PASSPHRASE` (new) replace the prompts. With
+`--no-sync` only the local file changes; you must then run `vault passwd` on the other devices as well.
+
+**If a device may be compromised**, also change the database password/certificate and re-enrol the 2FA accounts
+the device could read: a device that has the unlocked vault has already seen those secrets.
+
 ## Troubleshooting
 
 | Message | Cause and fix |
 |---------|---------------|
 | `no sync remote configured` | Run `otpforge remote set …` (see [Quick start](#quick-start)). |
+| `password_cmd program 'X' was not found on this computer` | `--password-cmd` needs an installed **program** that prints the password; `X` is not one. To give the password itself use `otpforge remote set --password`. |
+| `cannot connect to HOST:PORT: … No such host is known` (Windows) / `failed to lookup address information` / `Name or service not known` | The host name does not resolve. Check spelling and VPN/DNS; `--host` accepts a name or IP, optionally `host:port` (not a URL). Look at `otpforge remote show`. |
+| `invalid --host '…'` | The value contains a scheme, path, user or spaces. Use `--host NAME`, `--port N`, `--user U`, or `--url postgres://U@NAME:N/DB`. |
+| `no password was supplied` | The server wants a password and none of the four sources has one. Use `otpforge remote set --password`, or set `OTPFORGE_REMOTE_PASSWORD`. |
+| `the config says the password is stored in the vault, but this vault has none` | The vault was replaced or decrypted. Run `otpforge remote set --password` again. |
+| `Password … 1. environment … is set` in `remote show`, but you want a different one | An environment variable overrides everything; unset it. |
 | `the vault must be encrypted before it can be synced` | Run `otpforge vault encrypt` first. |
 | `cannot connect to HOST:PORT … Connection refused / timed out` | Wrong host/port, firewall, or the tailnet is down. Check `listen_addresses` and `pg_hba.conf`. |
 | `invalid peer certificate: certificate not valid for name "…"` | The certificate does not contain the host you connect to (the message lists the names it does contain). Connect using one of those names, or use `--sslmode verify-ca` with the right `--sslrootcert`. |

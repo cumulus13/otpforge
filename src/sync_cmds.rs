@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use otpforge::remote::{
     self, apply_changes, config_path, resolve_password, schema_sql, state_path, AutoSync,
-    BackendConfig, RemoteChanges, RemoteConfig, SslMode,
+    BackendConfig, PasswordSource, RemoteChanges, RemoteConfig, SslMode,
 };
 use otpforge::sync::{self, SyncOptions, SyncReport, SyncState};
 use otpforge::vault::{now_secs, Vault, VaultDiff};
@@ -93,9 +93,20 @@ pub(crate) struct RemoteSetArgs {
     /// Row id for this vault, so one database can hold several vaults [default: default]
     #[arg(long)]
     vault_id: Option<String>,
-    /// Command that prints the password or token, e.g. "pass show otpforge-db" (use "" to clear)
+    /// Ask for the database password now and keep it in the encrypted vault (this device only;
+    /// works on every platform). With piped input the first line is used.
+    #[arg(long, conflicts_with = "clear_password")]
+    password: bool,
+    /// Forget the database password stored in the vault
+    #[arg(long)]
+    clear_password: bool,
+    /// A PROGRAM that prints the password or token (not the password itself), e.g.
+    /// "pass show otpforge-db" or "aws rds generate-db-auth-token ..." (use "" to clear)
     #[arg(long, value_name = "COMMAND")]
     password_cmd: Option<String>,
+    /// Save even if checks fail (e.g. the --password-cmd program is not installed yet)
+    #[arg(long)]
+    force: bool,
     /// Connection timeout in seconds [default: 8]
     #[arg(long, value_name = "SECS")]
     connect_timeout: Option<u64>,
@@ -110,26 +121,33 @@ pub(crate) struct RemoteSetArgs {
     sync_timeout: Option<u64>,
 }
 
-impl From<RemoteSetArgs> for RemoteChanges {
-    fn from(a: RemoteSetArgs) -> Self {
+impl RemoteSetArgs {
+    fn to_changes(&self) -> RemoteChanges {
         RemoteChanges {
-            backend: a.backend,
-            url: a.url,
-            host: a.host,
-            port: a.port,
-            dbname: a.dbname,
-            user: a.user,
-            sslmode: a.sslmode,
-            sslrootcert: a.sslrootcert,
-            sslcert: a.sslcert,
-            sslkey: a.sslkey,
-            table: a.table,
-            vault_id: a.vault_id,
-            password_cmd: a.password_cmd,
-            connect_timeout_secs: a.connect_timeout,
-            path: a.path,
-            auto_sync: a.auto_sync,
-            sync_timeout_secs: a.sync_timeout,
+            backend: self.backend.clone(),
+            url: self.url.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            dbname: self.dbname.clone(),
+            user: self.user.clone(),
+            sslmode: self.sslmode,
+            sslrootcert: self.sslrootcert.clone(),
+            sslcert: self.sslcert.clone(),
+            sslkey: self.sslkey.clone(),
+            table: self.table.clone(),
+            vault_id: self.vault_id.clone(),
+            password_cmd: self.password_cmd.clone(),
+            connect_timeout_secs: self.connect_timeout,
+            password_in_vault: if self.password {
+                Some(true)
+            } else if self.clear_password {
+                Some(false)
+            } else {
+                None
+            },
+            path: self.path.clone(),
+            auto_sync: self.auto_sync,
+            sync_timeout_secs: self.sync_timeout,
         }
     }
 }
@@ -150,17 +168,47 @@ fn require_config(vault_file: &Path) -> Result<RemoteConfig> {
     })
 }
 
-fn db_password(cfg: &RemoteConfig, interactive: bool) -> Result<Option<Zeroizing<String>>> {
+/// Finds the database password: environment, `password_cmd`, the password stored in `vault`,
+/// then (only if `interactive` and on a terminal) a hidden prompt.
+fn password_for(
+    cfg: &RemoteConfig,
+    vault: Option<&Vault>,
+    interactive: bool,
+) -> Result<Option<(Zeroizing<String>, PasswordSource)>> {
     let BackendConfig::Postgres(pg) = &cfg.backend else {
         return Ok(None);
     };
-    let label = format!("Password or token for {}@{}: ", pg.user, pg.host);
+    let label = format!("Database password or token for {}@{}: ", pg.user, pg.host);
     let prompt = move || read_line_secret(&label).map(|p| Zeroizing::new(p.trim_end().to_owned()));
     let can_prompt = interactive && io::stdin().is_terminal();
     resolve_password(
         pg,
+        vault.and_then(Vault::remote_password),
         can_prompt.then_some(&prompt as &dyn Fn() -> Result<Zeroizing<String>>),
     )
+}
+
+/// Like [`password_for`] for commands that have not opened the vault: the vault is only
+/// unlocked (asking for its passphrase) when the password is kept there.
+fn password_without_vault(
+    cfg: &RemoteConfig,
+    vault_file: &Path,
+    interactive: bool,
+) -> Result<Option<(Zeroizing<String>, PasswordSource)>> {
+    if let Some(found) = password_for(cfg, None, false)? {
+        return Ok(Some(found));
+    }
+    let in_vault = matches!(&cfg.backend, BackendConfig::Postgres(pg) if pg.password_in_vault);
+    if in_vault && vault_file.exists() {
+        let vault = load_vault(vault_file)?;
+        if let Some(found) = password_for(cfg, Some(&vault), false)? {
+            return Ok(Some(found));
+        }
+        return Err(Error::Remote(
+            "the config says the password is stored in the vault, but this vault has none: run `otpforge remote set --password` again".into(),
+        ));
+    }
+    password_for(cfg, None, interactive)
 }
 
 /// Runs one sync in a worker thread with the configured deadline. With
@@ -171,10 +219,9 @@ fn run_sync(
     cfg: &RemoteConfig,
     dry_run: bool,
     only_if_stale: bool,
-    interactive: bool,
+    password: Option<Zeroizing<String>>,
     rekey_to: Option<Zeroizing<String>>,
 ) -> Result<Option<(Vault, SyncReport)>> {
-    let password = db_password(cfg, interactive)?;
     let mut local = vault.clone();
     let (cfg2, path, state) = (
         cfg.clone(),
@@ -285,13 +332,14 @@ pub(crate) fn rotate(
         warn("a remote is configured but --no-sync was given: only this device changes passphrase; run `otpforge vault passwd` on the other devices and sync afterwards");
         return Ok(None);
     }
+    let password = password_for(&cfg, Some(vault), true)?.map(|(p, _)| p);
     let (merged, report) = run_sync(
         vault,
         vault_file,
         &cfg,
         false,
         false,
-        true,
+        password,
         Some(new_passphrase.clone()),
     )?
     .expect("a forced sync always yields a report");
@@ -318,14 +366,62 @@ pub(crate) fn sync_cmd(args: &SyncArgs, vault_file: &Path) -> Result<()> {
         let pass = ask_passphrase("Vault passphrase (the one your other devices use): ")?;
         vault.set_passphrase(Some(pass))?;
     }
-    let (_, report) = run_sync(&vault, vault_file, &cfg, args.dry_run, false, true, None)?
-        .expect("a forced sync always yields a report");
+    let found = password_for(&cfg, Some(&vault), true)?;
+    let source = found.as_ref().map(|(_, s)| *s);
+    let password = found.map(|(p, _)| p);
+    let (merged, report) = run_sync(
+        &vault,
+        vault_file,
+        &cfg,
+        args.dry_run,
+        false,
+        password.clone(),
+        None,
+    )?
+    .expect("a forced sync always yields a report");
     print_report(&report, &cfg);
+    if !args.dry_run && source == Some(PasswordSource::Prompt) {
+        offer_to_store_password(merged, password, vault_file, &cfg)?;
+    }
+    Ok(())
+}
+
+/// After a sync that needed a typed password: offer to keep it in the encrypted vault.
+fn offer_to_store_password(
+    mut vault: Vault,
+    password: Option<Zeroizing<String>>,
+    vault_file: &Path,
+    cfg: &RemoteConfig,
+) -> Result<()> {
+    let (Some(password), true, true) = (password, vault.is_encrypted(), io::stdin().is_terminal())
+    else {
+        return Ok(());
+    };
+    eprint!(
+        "Remember this password in the encrypted vault, so automatic sync works without typing it? [y/N] "
+    );
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(());
+    }
+    vault.set_remote_password(Some(password))?;
+    vault.save(vault_file)?;
+    if let BackendConfig::Postgres(pg) = &cfg.backend {
+        let mut updated = cfg.clone();
+        updated.backend = BackendConfig::Postgres(otpforge::remote::PgConfig {
+            password_in_vault: true,
+            ..pg.clone()
+        });
+        updated.save(&config_path(vault_file))?;
+    }
+    println!("Password stored in the encrypted vault (this device only; it is never synced).");
     Ok(())
 }
 
 fn status(vault_file: &Path, cfg: &RemoteConfig) -> Result<()> {
-    let password = db_password(cfg, true)?;
+    let password = password_without_vault(cfg, vault_file, true)?.map(|(p, _)| p);
     let (cfg2, state_file) = (cfg.clone(), state_path(vault_file));
     let (remote_version, desc) = sync::with_deadline(cfg.sync_timeout_secs, move || {
         let mut r = remote::open(&cfg2, password)?;
@@ -372,7 +468,11 @@ pub(crate) fn auto_push(vault: &Vault, vault_file: &Path) {
     if !vault.is_encrypted() {
         return warn("a sync remote is configured but the vault is not encrypted; run `otpforge vault encrypt` to enable sync");
     }
-    match run_sync(vault, vault_file, &cfg, false, false, false, None) {
+    let password = match password_for(&cfg, Some(vault), false) {
+        Ok(found) => found.map(|(p, _)| p),
+        Err(e) => return warn(&format!("saved locally, but syncing failed: {e}")),
+    };
+    match run_sync(vault, vault_file, &cfg, false, false, password, None) {
         Ok(Some((_, report))) if !report.is_noop() => {
             eprintln!(
                 "synced with {} (this device: {}; remote: {})",
@@ -397,7 +497,11 @@ pub(crate) fn auto_pull(vault: &mut Vault, vault_file: &Path) {
         Ok(Some(cfg)) if cfg.auto_sync == AutoSync::Always => cfg,
         _ => return,
     };
-    match run_sync(vault, vault_file, &cfg, false, true, false, None) {
+    let password = match password_for(&cfg, Some(vault), false) {
+        Ok(found) => found.map(|(p, _)| p),
+        Err(_) => return,
+    };
+    match run_sync(vault, vault_file, &cfg, false, true, password, None) {
         Ok(Some((merged, report))) => {
             if !report.local.is_empty() {
                 eprintln!("synced: {}", describe_diff(&report.local));
@@ -452,16 +556,36 @@ fn show_config(vault_file: &Path) -> Result<()> {
             show("CA file:       ", &pg.sslrootcert, &mut out)?;
             show("Client cert:   ", &pg.sslcert, &mut out)?;
             show("Client key:    ", &pg.sslkey, &mut out)?;
-            let source = if std::env::var_os("OTPFORGE_REMOTE_PASSWORD").is_some() {
-                "OTPFORGE_REMOTE_PASSWORD".to_owned()
-            } else if std::env::var_os("PGPASSWORD").is_some() {
-                "PGPASSWORD".to_owned()
-            } else if let Some(cmd) = &pg.password_cmd {
-                format!("command: {}", cmd.join(" "))
-            } else {
-                "none configured (prompted on a terminal, or certificate auth)".to_owned()
-            };
-            writeln!(out, "Password from: {source}")?;
+            let env_var = ["OTPFORGE_REMOTE_PASSWORD", "PGPASSWORD"]
+                .into_iter()
+                .find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+            writeln!(out, "Password (first available is used):")?;
+            writeln!(
+                out,
+                "  1. environment   {}",
+                match env_var {
+                    Some(v) => format!("{v} is set"),
+                    None => "OTPFORGE_REMOTE_PASSWORD / PGPASSWORD not set".to_owned(),
+                }
+            )?;
+            writeln!(
+                out,
+                "  2. command       {}",
+                match &pg.password_cmd {
+                    Some(cmd) => cmd.join(" "),
+                    None => "not configured (--password-cmd)".to_owned(),
+                }
+            )?;
+            writeln!(
+                out,
+                "  3. encrypted vault  {}",
+                if pg.password_in_vault {
+                    "password stored (--password)"
+                } else {
+                    "nothing stored (remote set --password)"
+                }
+            )?;
+            writeln!(out, "  4. prompt        asked on a terminal for `sync`, `remote test` and `remote init`")?;
             writeln!(out, "Connect timeout: {}s", pg.connect_timeout_secs)?;
         }
         BackendConfig::File(f) => {
@@ -497,32 +621,57 @@ fn print_sql(table: &str) -> Result<()> {
     Ok(())
 }
 
+/// `remote set --password` / `--clear-password`: keep the database password in the encrypted vault.
+fn store_password(vault_file: &Path, store: bool) -> Result<()> {
+    if !vault_file.exists() {
+        if !store {
+            return Ok(());
+        }
+        return Err(Error::Vault(format!(
+            "there is no vault on this device yet ({}). On a new device run `otpforge remote set ...` without --password, then `otpforge sync`: it asks for the password and the vault passphrase and offers to remember the password",
+            vault_file.display()
+        )));
+    }
+    let mut vault = load_vault(vault_file)?;
+    if !vault.is_encrypted() {
+        return if store {
+            Err(Error::Vault(
+                "encrypt the vault first (`otpforge vault encrypt`): the password is stored inside it. Alternatively set OTPFORGE_REMOTE_PASSWORD".into(),
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    if store {
+        let password = read_line_secret("Database password or token (input hidden): ")?;
+        let password = Zeroizing::new(password.trim_end_matches(['\r', '\n']).to_owned());
+        vault.set_remote_password(Some(password))?;
+        vault.save(vault_file)?;
+        println!("Password stored in the encrypted vault (this device only; it is never synced).");
+    } else {
+        vault.set_remote_password(None)?;
+        vault.save(vault_file)?;
+        println!("Stored password removed from the vault.");
+    }
+    Ok(())
+}
+
 /// `otpforge remote ...`
 pub(crate) fn remote_cmd(cmd: &RemoteCommand, vault_file: &Path) -> Result<()> {
     let cfg_file = config_path(vault_file);
     match cmd {
         RemoteCommand::Set(args) => {
             let current = RemoteConfig::load(&cfg_file)?;
-            let changes = RemoteChanges::from(RemoteSetArgs {
-                backend: args.backend.clone(),
-                url: args.url.clone(),
-                host: args.host.clone(),
-                port: args.port,
-                dbname: args.dbname.clone(),
-                user: args.user.clone(),
-                sslmode: args.sslmode,
-                sslrootcert: args.sslrootcert.clone(),
-                sslcert: args.sslcert.clone(),
-                sslkey: args.sslkey.clone(),
-                table: args.table.clone(),
-                vault_id: args.vault_id.clone(),
-                password_cmd: args.password_cmd.clone(),
-                connect_timeout: args.connect_timeout,
-                path: args.path.clone(),
-                auto_sync: args.auto_sync,
-                sync_timeout: args.sync_timeout,
-            });
-            let cfg = apply_changes(current, changes)?;
+            let cfg = apply_changes(current, args.to_changes())?;
+            if let BackendConfig::Postgres(pg) = &cfg.backend {
+                if !args.force {
+                    pg.check_password_cmd()?;
+                }
+            }
+            // Store or forget the password first, so a failure leaves the config untouched.
+            if args.password || args.clear_password {
+                store_password(vault_file, args.password)?;
+            }
             cfg.save(&cfg_file)?;
             println!("Saved {}", cfg_file.display());
             show_config(vault_file)?;
@@ -560,7 +709,7 @@ pub(crate) fn remote_cmd(cmd: &RemoteCommand, vault_file: &Path) -> Result<()> {
         }
         RemoteCommand::Init { print_sql: false } => {
             let cfg = require_config(vault_file)?;
-            let password = db_password(&cfg, true)?;
+            let password = password_without_vault(&cfg, vault_file, true)?.map(|(p, _)| p);
             let cfg2 = cfg.clone();
             let desc = sync::with_deadline(cfg.sync_timeout_secs, move || {
                 let mut r = remote::open(&cfg2, password)?;
@@ -572,7 +721,7 @@ pub(crate) fn remote_cmd(cmd: &RemoteCommand, vault_file: &Path) -> Result<()> {
         }
         RemoteCommand::Test => {
             let cfg = require_config(vault_file)?;
-            let password = db_password(&cfg, true)?;
+            let password = password_without_vault(&cfg, vault_file, true)?.map(|(p, _)| p);
             let cfg2 = cfg.clone();
             let start = std::time::Instant::now();
             let lines = sync::with_deadline(cfg.sync_timeout_secs, move || {
