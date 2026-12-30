@@ -28,6 +28,7 @@ pub mod backup;
 pub mod clipboard;
 pub mod error;
 pub mod otp;
+pub mod passphrase;
 pub mod qr;
 pub mod remote;
 pub mod secret;

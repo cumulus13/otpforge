@@ -100,7 +100,51 @@ authenticator); and `updated_by` contains the host name of the last writer.
 | **2FA secrets** | The accounts you protect (PyPI, GitHub, ...). | Inside the vault | They are the data being synced |
 
 Changing the vault passphrase: see [Changing the vault passphrase](#changing-the-vault-passphrase-on-several-devices).
+Avoiding passphrase prompts: see [Not typing the vault passphrase every time](#not-typing-the-vault-passphrase-every-time).
 Providing the database password: see [Database password](#database-password-how-to-provide-it).
+
+## Not typing the vault passphrase every time
+
+Sync needs an **encrypted** vault, and an encrypted vault needs its passphrase whenever it is opened. That does
+not mean typing it all day. Pick what fits (details and exact files in [USAGE.md](USAGE.md#vault--the-vault-file)):
+
+| Option | Command | Prompts afterwards | What it protects |
+|--------|---------|--------------------|------------------|
+| **Remember on this device** | `otpforge vault remember` | none on this device | the synced copy and every vault file or backup that leaves the device (the key file stays here, never synced) |
+| **Generated key** | `otpforge vault encrypt --generate-key` | none on this device | same, and the key is random (160 bits) instead of a human-chosen passphrase |
+| Environment / file / command | `OTPFORGE_PASSPHRASE`, `OTPFORGE_PASSPHRASE_FILE`, `OTPFORGE_PASSPHRASE_COMMAND` | none | what your secret store protects: Docker/K8s secrets, a password manager, CI secrets |
+| Type it | (default) | every command | strongest against someone using this device while you are away |
+
+*Remembered* means a plain-text file `<vault>.key` next to the vault, readable only by your account. Anyone who
+can read your files on that device can open the vault there; that is the trade-off for convenience, so do it on
+devices you trust and keep full-disk encryption on. `otpforge vault forget` undoes it.
+
+**Why there is no "sync without a vault password" switch.** An unencrypted vault would put every 2FA secret in
+the database in readable form: anyone with read access to it, a cloud snapshot, a backup or the leaked database
+password could take over all your accounts. The generated key gives the same experience (nothing to type, ever, on
+your devices) while the database only holds ciphertext.
+
+**Generated key walk-through** (laptop A, phone B):
+
+```sh
+# A
+otpforge vault encrypt --generate-key
+#   Key (keep a copy somewhere safe ...):
+#     N4SV-IPIK-73OJ-MH32-OT4H-QXHH-UPHX-AUAP        <- shown once; `otpforge vault key` shows it again on A
+otpforge remote set --host db.example.com --user otp --password      # no prompts for the vault from here on
+otpforge remote init && otpforge sync
+
+# B (new device)
+otpforge remote set --host db.example.com --user otp
+otpforge sync
+#   Vault passphrase (the one your other devices use): N4SV-IPIK-...   <- paste the key
+#   Database password or token for otp@db.example.com: ********
+#   Remember this passphrase on this device ...? [y/N] y
+#   Remember this password in the encrypted vault ...? [y/N] y
+otpforge pypi                                                       # no prompts ever again on B
+```
+
+Store the key in your password manager: it is the only way to add a device or recover if every device is lost.
 
 ## Quick start
 
@@ -561,6 +605,9 @@ otpforge vault path                  # shows the vault file; delete it, and vaul
 otpforge sync                        # asks for the NEW passphrase (and the database password), pulls everything
 ```
 
+**Remembered passphrases** are updated automatically by `vault passwd`. With `--generate-key` the new passphrase is a
+random key (printed once, remembered here) that you then enter on the other devices.
+
 **Scripts:** `OTPFORGE_PASSPHRASE` (current) and `OTPFORGE_NEW_PASSPHRASE` (new) replace the prompts. With
 `--no-sync` only the local file changes; you must then run `vault passwd` on the other devices as well.
 
@@ -571,6 +618,10 @@ the device could read: a device that has the unlocked vault has already seen tho
 
 | Message | Cause and fix |
 |---------|---------------|
+| `passphrase required: set OTPFORGE_PASSPHRASE, OTPFORGE_PASSPHRASE_FILE or OTPFORGE_PASSPHRASE_COMMAND, run `otpforge vault remember` …` | The vault is encrypted, no source was found and there is no terminal (cron, CI, background sync). Use one of the options in [Not typing the vault passphrase every time](#not-typing-the-vault-passphrase-every-time). |
+| `wrong passphrase or corrupted vault: the passphrase used came from the passphrase remembered on this device` | The passphrase was changed elsewhere. `otpforge vault forget`, then use the current passphrase and `otpforge vault remember` again. On a terminal you are simply asked. |
+| `… is UTF-16 encoded; save it as UTF-8` | A passphrase file written by Windows PowerShell 5 (`Out-File`). Re-save it as UTF-8 (`[IO.File]::WriteAllText(path, text)`), no BOM needed. |
+| `OTPFORGE_PASSPHRASE_COMMAND program 'X' was not found` | That variable must name a **program that prints the passphrase**, not the passphrase. Use `OTPFORGE_PASSPHRASE` for the value itself. |
 | `no sync remote configured` | Run `otpforge remote set …` (see [Quick start](#quick-start)). |
 | `password_cmd program 'X' was not found on this computer` | `--password-cmd` needs an installed **program** that prints the password; `X` is not one. To give the password itself use `otpforge remote set --password`. |
 | `cannot connect to HOST:PORT: … No such host is known` (Windows) / `failed to lookup address information` / `Name or service not known` | The host name does not resolve. Check spelling and VPN/DNS; `--host` accepts a name or IP, optionally `host:port` (not a URL). Look at `otpforge remote show`. |

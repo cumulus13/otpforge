@@ -20,6 +20,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use otpforge::otp::{self, Algorithm, TotpParams};
+use otpforge::passphrase::{self, PassphraseSource};
 use otpforge::secret::{Secret, DEFAULT_SECRET_BYTES, MAX_SECRET_BYTES, MIN_SECRET_BYTES};
 use otpforge::vault::{self, Entry, Vault};
 use otpforge::{backup, clipboard, qr, uri, Error, Result};
@@ -98,12 +99,29 @@ enum Command {
 enum VaultCommand {
     /// Print the vault file location
     Path,
+    /// Show whether the vault is encrypted, where its passphrase comes from, and the sync setup
+    Status,
     /// Encrypt the vault with a passphrase (Argon2id + ChaCha20-Poly1305)
-    Encrypt,
+    Encrypt {
+        /// Do not invent a passphrase: generate a random key, remember it on this device and
+        /// print it once (you will never be asked to type it here)
+        #[arg(long)]
+        generate_key: bool,
+    },
     /// Remove encryption from the vault
     Decrypt,
     /// Change the passphrase (also re-encrypts the remote copy when sync is configured)
-    Passwd,
+    Passwd {
+        /// Use a freshly generated random key instead of typing a new passphrase
+        #[arg(long)]
+        generate_key: bool,
+    },
+    /// Remember the passphrase on this device so it is not asked for again
+    Remember,
+    /// Forget the remembered passphrase
+    Forget,
+    /// Print the remembered passphrase (to enter it on another device)
+    Key,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -336,21 +354,52 @@ fn read_line_secret(prompt: &str) -> Result<Zeroizing<String>> {
     Ok(line)
 }
 
-fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
-    if let Ok(p) = std::env::var("OTPFORGE_PASSPHRASE") {
-        if !p.is_empty() {
-            return Ok(Zeroizing::new(p));
-        }
-    }
+/// Asks for a passphrase on the terminal (hidden). Fails with advice when there is no terminal.
+fn prompt_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
     if !io::stdin().is_terminal() {
         return Err(Error::Vault(
-            "passphrase required: set OTPFORGE_PASSPHRASE or run in an interactive terminal".into(),
+            "passphrase required: set OTPFORGE_PASSPHRASE, OTPFORGE_PASSPHRASE_FILE or OTPFORGE_PASSPHRASE_COMMAND, run `otpforge vault remember` once on this device, or use an interactive terminal".into(),
         ));
     }
     eprint!("{prompt}");
     io::stderr().flush()?;
     let value = rpassword::read_password()?;
     Ok(Zeroizing::new(value))
+}
+
+/// A passphrase for a new vault: `OTPFORGE_PASSPHRASE` or a prompt.
+fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    if let Ok(p) = std::env::var("OTPFORGE_PASSPHRASE") {
+        if !p.is_empty() {
+            return Ok(Zeroizing::new(p));
+        }
+    }
+    prompt_passphrase(prompt)
+}
+
+/// After a typed passphrase: offer to keep it on this device (terminal only, default no).
+fn offer_to_remember(vault_file: &Path, passphrase: &str) {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return;
+    }
+    eprint!(
+        "Remember this passphrase on this device so you are not asked for it again? It would be kept in plain text in {} (readable only by you; never synced). [y/N] ",
+        passphrase::key_file_path(vault_file).display()
+    );
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err()
+        || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    {
+        return;
+    }
+    match passphrase::remember(vault_file, passphrase) {
+        Ok(file) => eprintln!(
+            "Remembered in {}. Undo with `otpforge vault forget`.",
+            file.display()
+        ),
+        Err(e) => eprintln!("warning: could not remember the passphrase: {e}"),
+    }
 }
 
 fn new_passphrase() -> Result<Zeroizing<String>> {
@@ -409,7 +458,39 @@ fn load_vault(path: &Path) -> Result<Vault> {
             }
         }
     }
-    Vault::load(path, || ask_passphrase("Vault passphrase: "))
+    if passphrase::key_file_exposed(path) {
+        eprintln!(
+            "warning: {} can be read by other users; run `chmod 600` on it",
+            passphrase::key_file_path(path).display()
+        );
+    }
+    let source = std::cell::Cell::new(None::<PassphraseSource>);
+    let loaded = Vault::load(path, || match passphrase::resolve(path)? {
+        Some((pass, from)) => {
+            source.set(Some(from));
+            Ok(pass)
+        }
+        None => prompt_passphrase("Vault passphrase: "),
+    });
+    match (loaded, source.get()) {
+        (Err(Error::Vault(m)), Some(PassphraseSource::Remembered))
+            if m.contains("wrong passphrase") && io::stdin().is_terminal() =>
+        {
+            eprintln!("note: the remembered passphrase no longer opens this vault (was it changed on another device?). Enter the current one; `otpforge vault remember` updates the remembered copy.");
+            Vault::load(path, || prompt_passphrase("Vault passphrase: "))
+        }
+        (Err(Error::Vault(m)), Some(from)) if m.contains("wrong passphrase") => {
+            let fix = match from {
+                PassphraseSource::Remembered => "run `otpforge vault forget`, then use the current passphrase (and `otpforge vault remember` again)",
+                _ => "check that value",
+            };
+            Err(Error::Vault(format!(
+                "{m}: the passphrase used came from {}; {fix}",
+                from.describe()
+            )))
+        }
+        (other, _) => other,
+    }
 }
 
 /// Loads the vault for reading and, with `auto_sync = always`, pulls remote changes first.
@@ -971,31 +1052,114 @@ fn generate(args: &GenerateArgs, vault_file: &Path) -> Result<()> {
     Ok(())
 }
 
+fn vault_status(path: &Path) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "Vault file:   {}", path.display())?;
+    match Vault::peek(path)? {
+        None => writeln!(
+            out,
+            "State:        not created yet (the first `otpforge add` creates it)"
+        )?,
+        Some(info) => writeln!(
+            out,
+            "State:        format version {}, {}",
+            info.version,
+            if info.encrypted {
+                "encrypted"
+            } else {
+                "NOT encrypted (file permissions only; sync needs `otpforge vault encrypt`)"
+            }
+        )?,
+    }
+    let set = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
+    writeln!(out, "Passphrase sources, in the order they are tried:")?;
+    for var in [
+        "OTPFORGE_PASSPHRASE",
+        "OTPFORGE_PASSPHRASE_FILE",
+        "OTPFORGE_PASSPHRASE_COMMAND",
+    ] {
+        writeln!(
+            out,
+            "  {var:<28} {}",
+            if set(var) { "set" } else { "not set" }
+        )?;
+    }
+    let key_file = passphrase::key_file_path(path);
+    writeln!(
+        out,
+        "  remembered on this device    {}",
+        if key_file.exists() {
+            format!("yes ({})", key_file.display())
+        } else {
+            "no (`otpforge vault remember`)".to_owned()
+        }
+    )?;
+    writeln!(
+        out,
+        "  prompt                       otherwise, on a terminal"
+    )?;
+    match otpforge::remote::RemoteConfig::load(&otpforge::remote::config_path(path))? {
+        Some(cfg) => writeln!(
+            out,
+            "Sync remote:  {} (auto-sync: {})",
+            cfg.describe(),
+            cfg.auto_sync
+        )?,
+        None => writeln!(out, "Sync remote:  not configured (`otpforge remote set`)")?,
+    }
+    Ok(())
+}
+
 fn vault_cmd(cmd: &VaultCommand, path: &Path) -> Result<()> {
     match cmd {
         VaultCommand::Path => {
             println!("{}", path.display());
             Ok(())
         }
-        VaultCommand::Encrypt => {
+        VaultCommand::Status => vault_status(path),
+        VaultCommand::Encrypt { generate_key } => {
             let mut vault = load_vault(path)?;
             if vault.is_encrypted() {
                 return Err(Error::Vault("vault is already encrypted".into()));
             }
-            vault.set_passphrase(Some(new_passphrase()?))?;
+            if *generate_key {
+                let key = passphrase::generate_key()?;
+                vault.set_passphrase(Some(key.clone()))?;
+                vault.save(path)?;
+                let key_file = passphrase::remember(path, &key)?;
+                sync_cmds::auto_push(&vault, path);
+                println!("Vault encrypted with a generated key: {}", path.display());
+                println!("\nKey (keep a copy somewhere safe: it is needed to add other devices and to recover):");
+                println!("  {}\n", key.as_str());
+                println!(
+                    "It is remembered on this device in {} (plain text, readable only by you),\nso you will not be asked for it here. On another device run `otpforge sync` and enter the key.",
+                    key_file.display()
+                );
+                return Ok(());
+            }
+            let typed = new_passphrase()?;
+            vault.set_passphrase(Some(typed.clone()))?;
             vault.save(path)?;
             sync_cmds::auto_push(&vault, path);
             println!("Vault encrypted: {}", path.display());
+            if std::env::var_os("OTPFORGE_PASSPHRASE").is_none() {
+                offer_to_remember(path, &typed);
+            }
             Ok(())
         }
-        VaultCommand::Passwd => {
+        VaultCommand::Passwd { generate_key } => {
             let vault = load_vault(path)?;
             if !vault.is_encrypted() {
                 return Err(Error::Vault(
                     "the vault is not encrypted; use `otpforge vault encrypt` first".into(),
                 ));
             }
-            let new = new_passphrase_for_change()?;
+            let was_remembered = passphrase::key_file_path(path).exists();
+            let new = if *generate_key {
+                passphrase::generate_key()?
+            } else {
+                new_passphrase_for_change()?
+            };
             // Validate the new passphrase before anything is touched.
             let mut probe = vault.clone();
             probe.set_passphrase(Some(new.clone()))?;
@@ -1004,8 +1168,46 @@ fn vault_cmd(cmd: &VaultCommand, path: &Path) -> Result<()> {
                 None => probe.save(path)?,
             }
             println!("Passphrase changed: {}", path.display());
+            if *generate_key || was_remembered {
+                passphrase::remember(path, &new)?;
+                if *generate_key {
+                    println!("\nNew key (keep a copy somewhere safe; enter it on your other devices):\n  {}", new.as_str());
+                } else {
+                    println!("Updated the passphrase remembered on this device.");
+                }
+            }
             Ok(())
         }
+        VaultCommand::Remember => {
+            let vault = load_vault(path)?;
+            let Some(pass) = vault.passphrase() else {
+                return Err(Error::Vault(
+                    "the vault is not encrypted, so there is no passphrase to remember".into(),
+                ));
+            };
+            let file = passphrase::remember(path, pass)?;
+            println!("Passphrase remembered in {}", file.display());
+            println!("It is stored in plain text, readable only by you, and never synced: anyone who can read that file can open this vault. Undo with `otpforge vault forget`.");
+            Ok(())
+        }
+        VaultCommand::Forget => {
+            if passphrase::forget(path)? {
+                println!("The remembered passphrase was removed; you will be asked for it again.");
+            } else {
+                println!("No passphrase was remembered on this device.");
+            }
+            Ok(())
+        }
+        VaultCommand::Key => match passphrase::remembered(path)? {
+            Some(pass) => {
+                println!("{}", pass.as_str());
+                Ok(())
+            }
+            None => Err(Error::Vault(
+                "no passphrase is remembered on this device; run `otpforge vault remember` first"
+                    .into(),
+            )),
+        },
         VaultCommand::Decrypt => {
             let mut vault = load_vault(path)?;
             if !vault.is_encrypted() {
@@ -1014,6 +1216,9 @@ fn vault_cmd(cmd: &VaultCommand, path: &Path) -> Result<()> {
             vault.set_passphrase(None)?;
             vault.save(path)?;
             sync_cmds::auto_push(&vault, path);
+            if passphrase::forget(path)? {
+                println!("The remembered passphrase was removed (it no longer applies).");
+            }
             println!(
                 "Vault decrypted (now protected by file permissions only): {}",
                 path.display()

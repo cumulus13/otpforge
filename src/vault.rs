@@ -469,6 +469,15 @@ impl fmt::Debug for Vault {
     }
 }
 
+/// What can be known about a vault file without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultInfo {
+    /// File format version.
+    pub version: u32,
+    /// Whether a passphrase is needed to open it.
+    pub encrypted: bool,
+}
+
 /// Differences between two vault states, by account name.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VaultDiff {
@@ -571,6 +580,27 @@ impl Vault {
             },
         };
         Ok(Zeroizing::new(serde_json::to_vec_pretty(&file)?))
+    }
+
+    /// Reads only the header of the vault file (no passphrase needed): `None` if it does not
+    /// exist, otherwise the format version and whether it is encrypted.
+    pub fn peek(path: &Path) -> Result<Option<VaultInfo>> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+            encrypted: bool,
+        }
+        let raw = match fs::read(path) {
+            Ok(raw) => Zeroizing::new(raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let header: Header = serde_json::from_slice(&raw)
+            .map_err(|e| Error::Vault(format!("{} is not a valid vault: {e}", path.display())))?;
+        Ok(Some(VaultInfo {
+            version: header.version,
+            encrypted: header.encrypted,
+        }))
     }
 
     /// Loads the vault at `path`. A missing file yields an empty vault.

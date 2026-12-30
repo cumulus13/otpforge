@@ -15,7 +15,8 @@ use otpforge::sync::{self, SyncOptions, SyncReport, SyncState};
 use otpforge::vault::{now_secs, Vault, VaultDiff};
 use otpforge::{Error, Result};
 
-use super::{ask_passphrase, load_vault, read_line_secret};
+use super::{load_vault, offer_to_remember, prompt_passphrase, read_line_secret};
+use otpforge::passphrase;
 
 static NO_SYNC: AtomicBool = AtomicBool::new(false);
 
@@ -358,12 +359,21 @@ pub(crate) fn sync_cmd(args: &SyncArgs, vault_file: &Path) -> Result<()> {
         return status(vault_file, &cfg);
     }
     let mut vault = load_vault(vault_file)?;
+    let mut typed_passphrase: Option<Zeroizing<String>> = None;
     if !vault.is_encrypted() {
         if !vault.is_empty() {
             return Err(Error::NeedsEncryption);
         }
         // Fresh device: adopt the passphrase used by the remote vault.
-        let pass = ask_passphrase("Vault passphrase (the one your other devices use): ")?;
+        let pass = match passphrase::resolve(vault_file)? {
+            Some((pass, _)) => pass,
+            None => {
+                let typed =
+                    prompt_passphrase("Vault passphrase (the one your other devices use): ")?;
+                typed_passphrase = Some(typed.clone());
+                typed
+            }
+        };
         vault.set_passphrase(Some(pass))?;
     }
     let found = password_for(&cfg, Some(&vault), true)?;
@@ -380,8 +390,13 @@ pub(crate) fn sync_cmd(args: &SyncArgs, vault_file: &Path) -> Result<()> {
     )?
     .expect("a forced sync always yields a report");
     print_report(&report, &cfg);
-    if !args.dry_run && source == Some(PasswordSource::Prompt) {
-        offer_to_store_password(merged, password, vault_file, &cfg)?;
+    if !args.dry_run {
+        if let Some(typed) = &typed_passphrase {
+            offer_to_remember(vault_file, typed);
+        }
+        if source == Some(PasswordSource::Prompt) {
+            offer_to_store_password(merged, password, vault_file, &cfg)?;
+        }
     }
     Ok(())
 }

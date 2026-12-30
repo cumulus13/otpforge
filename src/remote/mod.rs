@@ -431,6 +431,10 @@ fn not_found_message(program: &str) -> String {
     format!("password_cmd program '{program}' was not found on this computer. {PASSWORD_CMD_HINT}")
 }
 
+const PASSPHRASE_CMD_HINT: &str =
+    "OTPFORGE_PASSPHRASE_COMMAND must be a PROGRAM that prints the vault passphrase \
+    (for example `pass show otpforge-vault`), not the passphrase itself";
+
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -493,37 +497,47 @@ fn build_command(program: &Path, args: &[String]) -> Command {
 }
 
 fn run_password_cmd(cmd: &[String]) -> Result<Zeroizing<String>> {
-    let program =
-        resolve_program(&cmd[0]).ok_or_else(|| Error::Remote(not_found_message(&cmd[0])))?;
+    run_secret_command(cmd, "password_cmd", PASSWORD_CMD_HINT)
+}
+
+/// Runs a program that prints a secret (a password, a passphrase) on standard output and
+/// returns it without the trailing newline. No shell is involved.
+pub fn run_secret_command(cmd: &[String], label: &str, hint: &str) -> Result<Zeroizing<String>> {
+    let program = resolve_program(&cmd[0]).ok_or_else(|| {
+        Error::Remote(format!(
+            "{label} program '{}' was not found on this computer. {hint}",
+            cmd[0]
+        ))
+    })?;
     let output = build_command(&program, &cmd[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|e| {
-            Error::Remote(format!(
-                "cannot run password_cmd '{}': {e}. {PASSWORD_CMD_HINT}",
-                cmd[0]
-            ))
-        })?;
+        .map_err(|e| Error::Remote(format!("cannot run {label} '{}': {e}. {hint}", cmd[0])))?;
     let stdout = Zeroizing::new(output.stdout);
     if !output.status.success() {
         return Err(Error::Remote(format!(
-            "password_cmd '{}' failed with {}; run it by hand to see why",
+            "{label} '{}' failed with {}; run it by hand to see why",
             cmd[0], output.status
         )));
     }
     let text = Zeroizing::new(
         String::from_utf8(stdout.to_vec())
-            .map_err(|_| Error::Remote("password_cmd printed invalid UTF-8".into()))?,
+            .map_err(|_| Error::Remote(format!("{label} printed invalid UTF-8")))?,
     );
     let trimmed = text.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Err(Error::Remote(format!(
-            "password_cmd '{}' printed nothing. {PASSWORD_CMD_HINT}",
+            "{label} '{}' printed nothing. {hint}",
             cmd[0]
         )));
     }
     Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+/// Hint text for `OTPFORGE_PASSPHRASE_COMMAND` errors.
+pub(crate) fn passphrase_command_hint() -> &'static str {
+    PASSPHRASE_CMD_HINT
 }
 
 /// Splits a command line into argv using the rules of the current platform

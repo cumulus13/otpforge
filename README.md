@@ -27,6 +27,9 @@ backup codes, and computes/verifies one-time codes (RFC 4226 / RFC 6238).
 - **Sync between devices** (`otpforge sync`, optional auto-sync): PostgreSQL with TLS (`verify-full`, `verify-ca`,
   mutual TLS) or a shared file; the remote only ever stores ciphertext; per-account merge with deletions;
   optimistic locking, offline-first, bounded timeouts; passphrase rotation across devices (`vault passwd`)
+- No more passphrase prompts when you do not want them: `vault remember`, or a generated random key
+  (`vault encrypt --generate-key`), or `OTPFORGE_PASSPHRASE_FILE` / `OTPFORGE_PASSPHRASE_COMMAND`; the vault and the
+  synced copy stay encrypted
 - Database password never stored in config files: keep it in the encrypted vault (`remote set --password`, works on
   every platform), or use an environment variable, a password-manager/IAM command (`--password-cmd`) or a prompt
 - `import` / `export --all` for migration and backups
@@ -88,6 +91,7 @@ otpforge remote init && otpforge sync
 # any other device: no re-registration, just the same remote and passphrase
 otpforge remote set --host db.example.com:5432 --user otp --db otpforge --sslmode verify-full
 otpforge sync && otpforge pypi          # asks for the vault passphrase and the database password
+otpforge vault remember                 # optional: keep the passphrase on this device (no more prompts here)
 ```
 
 Changes made with `add`, `remove`, `import`, ... are pushed automatically afterwards (`--auto-sync off|write|always`).

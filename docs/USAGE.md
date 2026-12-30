@@ -38,7 +38,9 @@ Default vault locations: Linux/BSD/Termux `~/.config/otpforge/vault.json`, macOS
 | Variable | Used by | Meaning |
 |----------|---------|---------|
 | `OTPFORGE_VAULT` | all | Vault path (same as `--vault`). |
-| `OTPFORGE_PASSPHRASE` | all, when the vault is encrypted | Vault passphrase, for scripts. Without it you are prompted (hidden) on a terminal. |
+| `OTPFORGE_PASSPHRASE` | all, when the vault is encrypted | Vault passphrase, for scripts. |
+| `OTPFORGE_PASSPHRASE_FILE` | same | Path of a file that contains the passphrase. |
+| `OTPFORGE_PASSPHRASE_COMMAND` | same | A program that prints the passphrase (no shell). |
 | `OTPFORGE_NEW_PASSPHRASE` | `vault passwd` | The new passphrase, for scripts. |
 | `OTPFORGE_SECRET` | `code`, `verify` without a name | Base32 secret. |
 | `OTPFORGE_REMOTE_PASSWORD`, `PGPASSWORD` | sync | Database password or token. Overrides a stored password and `--password-cmd`. |
@@ -153,15 +155,45 @@ Comparison is constant-time. Prints `valid (step offset: N)` or `invalid`.
 ### `vault` — the vault file
 
 ```sh
-otpforge vault path        # print the location
-otpforge vault encrypt     # protect with a passphrase (min. 8 characters; asked twice)
-otpforge vault decrypt     # remove the passphrase (disables sync)
-otpforge vault passwd      # change the passphrase; also re-encrypts the remote copy if sync is configured
-                           # several devices? run it on each one, same new passphrase (see SYNC.md)
+otpforge vault path                  # print the location
+otpforge vault status                # encrypted? where does the passphrase come from? sync configured?
+otpforge vault encrypt               # protect with a passphrase (min. 8 characters; asked twice)
+otpforge vault encrypt --generate-key  # no passphrase to invent or type: a random key, remembered here
+otpforge vault decrypt               # remove the passphrase (disables sync, forgets the remembered one)
+otpforge vault passwd                # change the passphrase (also re-encrypts the remote copy)
+otpforge vault passwd --generate-key # replace it by a freshly generated random key
+otpforge vault remember              # keep the passphrase on this device: no more prompts here
+otpforge vault forget                # undo `remember`
+otpforge vault key                   # print the remembered passphrase (to enter it on another device)
 ```
 
 Encryption is Argon2id (64 MiB, 3 passes) → ChaCha20-Poly1305 with a fresh salt and nonce on every save.
-**There is no passphrase recovery.** Keep the passphrase and the services' recovery codes safe.
+**There is no passphrase recovery.** Keep the passphrase (or the generated key) and the services' recovery codes safe.
+
+**Not typing the passphrase every time.** Where the passphrase comes from, first match wins:
+
+| # | Source | Set with | Typical use |
+|---|--------|----------|-------------|
+| 1 | `OTPFORGE_PASSPHRASE` | environment | CI, quick scripts |
+| 2 | `OTPFORGE_PASSPHRASE_FILE` | environment: path of a file containing it | Docker/Kubernetes secrets, `sops`, Windows scheduled tasks |
+| 3 | `OTPFORGE_PASSPHRASE_COMMAND` | environment: a **program** that prints it (no shell) | password managers: `pass show otpforge-vault`, `op read …`, `bw get password …` |
+| 4 | remembered on this device | `otpforge vault remember` | everyday use: laptop, phone/Termux |
+| 5 | hidden prompt | – | when nothing above applies and a terminal is attached |
+
+- `vault remember` writes the passphrase to `<vault>.key` next to the vault (`otpforge vault status` shows the path).
+  It is **plain text, readable only by you** (mode `0600`, directory `0700`; on Windows your profile's normal
+  permissions) and is never synced. It protects the copies that leave the device (database, backups, a vault
+  file copied elsewhere); it does **not** protect against someone who can read your files on this device.
+- After `vault encrypt` and after the first `sync` on a new device you are *offered* to remember the passphrase
+  (terminal only, default no).
+- `vault passwd` keeps the remembered passphrase up to date; `vault decrypt` removes it.
+- If the remembered passphrase stops working (changed on another device) a terminal run asks you for the current one;
+  scripts get an error telling you to run `otpforge vault forget`.
+- Password files may be UTF-8 with or without BOM and may end with a newline (Windows editors); UTF-16 is rejected
+  with an explanation.
+- There is deliberately **no option to sync an unencrypted vault**: the database would then hold every 2FA secret
+  in readable form. `vault encrypt --generate-key` gives the same "nothing to type" experience while the stored and
+  synced copies stay encrypted.
 
 ### `remote` and `sync`
 
@@ -243,6 +275,14 @@ into an encrypted archive.
 for `-c`.
 
 ## FAQ
+
+**It keeps asking for my vault passphrase.** Run `otpforge vault remember` once: the passphrase is kept on this
+device and nothing is asked again. Or encrypt with a random key you never type: `otpforge vault encrypt --generate-key`
+(or `vault passwd --generate-key`). Or use `OTPFORGE_PASSPHRASE_FILE` / `OTPFORGE_PASSPHRASE_COMMAND`. Details above and
+in [SYNC.md](SYNC.md#not-typing-the-vault-passphrase-every-time).
+
+**Can I sync without any vault passphrase?** Not with a plaintext vault: the database would hold your 2FA secrets in
+clear. Use a generated key instead: the vault is still encrypted, but you never type or invent anything.
 
 **Which password is which?** The *vault passphrase* opens your vault (same on every device). The *database
 password* only logs in to PostgreSQL for sync. Your 2FA secrets are the data inside. See

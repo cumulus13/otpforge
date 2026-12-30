@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-30
+
 ## [0.2.5] - 2026-12-27
 
 ## [0.2.4] - 2026-12-20
@@ -23,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optimistic locking with jittered retries: concurrent devices never overwrite each other (tested with 8 devices).
 - `remote set --password` keeps the database password **in the encrypted vault** (this device only, never uploaded,
   works on every platform); `--clear-password`; after a `sync` that needed a typed password you are offered to remember it.
+- **No more constant passphrase prompts**: `vault remember` / `vault forget` / `vault key`, `vault status`,
+  `vault encrypt --generate-key` and `vault passwd --generate-key` (random 160-bit key, remembered on the device),
+  `OTPFORGE_PASSPHRASE_FILE` and `OTPFORGE_PASSPHRASE_COMMAND`; offers to remember after `vault encrypt` and after the
+  first `sync` on a new device. A stale remembered passphrase falls back to a prompt on a terminal and explains itself
+  otherwise. Password files may have a BOM/CRLF; UTF-16 is rejected clearly.
 - `remote show` lists the four password sources in order and which are set.
 - `--host` accepts `host:port` and `[ipv6]:port`; obviously wrong values (URLs, spaces) are rejected with a reason.
 - Clearer errors: unresolvable host names, missing password, and a `--password-cmd` that is not a program.

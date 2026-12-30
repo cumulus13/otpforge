@@ -22,11 +22,12 @@ Also check the slim build: `cargo clippy --all-targets --no-default-features -- 
 | Path | What |
 |------|------|
 | `src/{otp,secret,uri,backup,qr,clipboard}.rs` | TOTP/HOTP, secrets, `otpauth://`, backup codes, QR, clipboard |
+| `src/passphrase.rs` | Non-interactive passphrase sources (env, file, command) and the remembered key file |
 | `src/vault.rs` | Vault format v2 (v1 readable), encryption, tombstones, merge |
 | `src/remote/` | Remote trait, config, file backend, PostgreSQL backend (`postgres` feature) |
 | `src/sync.rs` | Two-way sync, optimistic-lock retry, passphrase rotation, deadline helper |
 | `src/main.rs`, `src/sync_cmds.rs`, `src/bin/otp.rs` | CLI (`otp` re-uses `main.rs`) |
-| `tests/` | CLI integration tests (`cli`, `vault_cli`, `sync_cli`) and PostgreSQL tests (`postgres`) |
+| `tests/` | CLI integration tests (`cli`, `vault_cli`, `sync_cli`, `passphrase_cli`) and PostgreSQL tests (`postgres`) |
 | `docs/` | `USAGE.md`, `SYNC.md` |
 
 ## Testing PostgreSQL sync
